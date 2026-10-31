@@ -14,7 +14,7 @@ jobs:
   macos:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - name: Tag matches Cargo.toml
         run: |
@@ -27,7 +27,7 @@ jobs:
       - run: bash scripts/bundle-macos.sh
       # ditto keeps the bundle's signature and extended attributes; zip would drop them.
       - run: ditto -c -k --keepParent target/release/Viewer.app "Viewer-${GITHUB_REF_NAME#v}-macos-arm64.zip"
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v7
         with:
           name: macos
           path: Viewer-*-macos-arm64.zip
@@ -47,7 +47,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -56,7 +56,7 @@ jobs:
         run: cargo test --release --target ${{ matrix.target }}
       - run: cargo build --release --target ${{ matrix.target }}
       - run: cp "target/${{ matrix.target }}/release/viewer.exe" "viewer-${GITHUB_REF_NAME#v}-windows-${{ matrix.arch }}.exe"
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v7
         with:
           name: windows-${{ matrix.arch }}
           path: viewer-*-windows-${{ matrix.arch }}.exe
@@ -68,7 +68,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
