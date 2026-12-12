@@ -1,0 +1,323 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Viewer — 輕量、省記憶體的圖片檢視器</title>
+<meta name="description" content="macOS 與 Windows 的輕量圖片檢視器：雙擊就開、方向鍵翻同資料夾、滾輪縮放，支援 JPEG、PNG、GIF／WebP 動畫、BMP、TIFF、SVG，記憶體占用低。">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Viewer — 輕量、省記憶體的圖片檢視器">
+<meta property="og:description" content="雙擊就開，方向鍵翻頁，滾輪縮放。macOS 與 Windows。">
+<meta property="og:url" content="https://linzeyan.github.io/viewer/">
+<meta property="og:image" content="https://linzeyan.github.io/viewer/icon.png">
+<meta name="theme-color" content="#4338CA">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon.png">
+<style>
+:root {
+  --bg: #F3F2F8;
+  --panel: #FFFFFF;
+  --ink: #17143A;
+  --muted: #55527A;
+  --rule: #D9D7EA;
+  --accent: #4338CA;
+  --accent-ink: #FFFFFF;
+  --sun: #FDE68A;
+  --bar: #4338CA;
+  --bar-dim: #A5B4FC;
+  --code: #E8E7F4;
+  --shadow: 0 0 0 1px rgb(23 20 58 / 0.08), 0 1px 2px rgb(23 20 58 / 0.06), 0 12px 32px -8px rgb(23 20 58 / 0.18);
+  --sans: system-ui, -apple-system, "Segoe UI", "PingFang TC", "Microsoft JhengHei", sans-serif;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0E0D1F;
+    --panel: #1A1838;
+    --ink: #EEEDFA;
+    --muted: #A9A7CE;
+    --rule: #2D2A57;
+    --accent: #A5B4FC;
+    --accent-ink: #14123A;
+    --bar: #A5B4FC;
+    --bar-dim: #4338CA;
+    --code: #24214A;
+    --shadow: 0 0 0 1px rgb(255 255 255 / 0.08), 0 12px 32px -8px rgb(0 0 0 / 0.6);
+  }
+}
+*, *::before, *::after { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font: 400 1.0625rem/1.65 var(--sans);
+  -webkit-font-smoothing: antialiased;
+}
+a { color: var(--accent); text-underline-offset: 0.2em; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 4px; }
+h1, h2, h3 { text-wrap: balance; margin: 0; line-height: 1.15; }
+p { text-wrap: pretty; margin: 0; }
+code, kbd { font-family: var(--mono); font-size: 0.875em; }
+code { background: var(--code); padding: 0.1em 0.4em; border-radius: 5px; overflow-wrap: anywhere; }
+pre { margin: 0.75rem 0 1rem; padding: 0.9rem 1rem; background: var(--code); border-radius: 10px; overflow-x: auto; line-height: 1.7; }
+pre code { padding: 0; background: none; border-radius: 0; overflow-wrap: normal; white-space: pre; }
+.wrap { max-width: 68rem; margin: 0 auto; padding: 0 1.25rem; }
+.eyebrow { font: 500 0.8125rem/1 var(--mono); letter-spacing: 0.04em; color: var(--muted); margin: 0 0 1rem; }
+
+header.top { padding: 1.25rem 0; }
+header.top .wrap { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
+.brand { display: inline-flex; align-items: center; gap: 0.625rem; font-weight: 700; color: var(--ink); text-decoration: none; }
+.brand img { width: 32px; height: 32px; border-radius: 8px; outline: 1px solid oklch(0 0 0 / 0.1); outline-offset: -1px; }
+.top nav { display: flex; gap: 0.25rem; }
+.top nav a { color: var(--muted); text-decoration: none; padding: 0.625rem 0.75rem; border-radius: 8px; transition-property: color, background-color; transition-duration: 150ms; }
+.top nav a:hover { color: var(--ink); background: var(--code); }
+
+.hero { padding: 2.5rem 0 4rem; }
+.hero .wrap { display: grid; gap: 3rem; align-items: center; }
+.hero h1 { font-size: clamp(2.5rem, 7vw, 4.5rem); font-weight: 800; letter-spacing: -0.02em; }
+.hero h1 span { color: var(--accent); }
+.hero .lead { margin-top: 1.25rem; font-size: 1.1875rem; color: var(--muted); max-width: 30rem; }
+.cta { display: flex; flex-wrap: wrap; gap: 0.75rem; margin-top: 2rem; }
+.btn {
+  display: inline-flex; align-items: center; min-height: 44px; padding: 0 1.25rem;
+  border-radius: 10px; font-weight: 600; text-decoration: none;
+  transition-property: scale, background-color, box-shadow; transition-duration: 150ms; transition-timing-function: ease-out;
+}
+.btn:active { scale: 0.96; }
+.btn.primary { background: var(--accent); color: var(--accent-ink); }
+.btn.primary:hover { box-shadow: 0 6px 18px -6px var(--accent); }
+.btn.ghost { color: var(--ink); box-shadow: 0 0 0 1px var(--rule); }
+.btn.ghost:hover { background: var(--panel); }
+.meta { margin-top: 1rem; font: 400 0.8125rem/1.5 var(--mono); color: var(--muted); }
+
+.stage { position: relative; padding-bottom: 3.5rem; }
+.window { background: var(--panel); border-radius: 14px; box-shadow: var(--shadow); overflow: hidden; }
+.titlebar { display: flex; align-items: center; gap: 0.75rem; padding: 0.625rem 0.875rem; border-bottom: 1px solid var(--rule); }
+.dots { display: flex; gap: 6px; }
+.dots i { width: 10px; height: 10px; border-radius: 50%; background: var(--rule); }
+.titlebar b { flex: 1; text-align: center; font: 500 0.8125rem/1 var(--mono); color: var(--muted); margin-right: 3rem; font-variant-numeric: tabular-nums; }
+.window svg { display: block; width: 100%; height: auto; }
+.loupe {
+  position: absolute; right: -0.25rem; bottom: 0; width: 9.5rem; height: 9.5rem;
+  border-radius: 50%; overflow: hidden; box-shadow: var(--shadow), 0 0 0 4px var(--panel);
+}
+.loupe svg { display: block; width: 100%; height: 100%; }
+.loupe-label {
+  position: absolute; right: 9.75rem; bottom: 0.5rem; font: 500 0.75rem/1 var(--mono);
+  background: var(--ink); color: var(--bg); padding: 0.375rem 0.5rem; border-radius: 6px;
+}
+
+section.block { padding: 4rem 0; border-top: 1px solid var(--rule); }
+section.block h2 { font-size: clamp(1.75rem, 4vw, 2.5rem); font-weight: 800; letter-spacing: -0.01em; }
+section.block .intro { margin-top: 0.875rem; color: var(--muted); max-width: 40rem; }
+
+.keys { margin-top: 2rem; display: grid; gap: 0; border-top: 1px solid var(--rule); }
+.keys div { display: grid; grid-template-columns: 1fr; gap: 0.25rem; padding: 1rem 0; border-bottom: 1px solid var(--rule); }
+.keys dt { display: flex; flex-wrap: wrap; gap: 0.375rem; align-items: center; }
+.keys dd { margin: 0; color: var(--muted); }
+kbd {
+  display: inline-block; min-width: 2rem; text-align: center; padding: 0.25rem 0.5rem; border-radius: 6px;
+  background: var(--panel); box-shadow: 0 0 0 1px var(--rule), 0 2px 0 var(--rule); color: var(--ink);
+}
+.keys .plain { font-weight: 600; }
+
+.formats { display: flex; flex-wrap: wrap; gap: 0.5rem; margin: 2rem 0 0; padding: 0; list-style: none; }
+.formats li { background: var(--panel); padding: 0.625rem 0.875rem; border-radius: 10px; box-shadow: 0 0 0 1px var(--rule); }
+.formats b { font-weight: 700; }
+.formats small { display: block; font: 400 0.75rem/1.4 var(--mono); color: var(--muted); }
+.notes { margin-top: 1.5rem; color: var(--muted); font-size: 0.9375rem; }
+
+.mem { margin-top: 2rem; display: grid; gap: 1.25rem; }
+.mem .row { display: grid; gap: 0.5rem; }
+.mem .row > span { display: flex; justify-content: space-between; gap: 1rem; font-variant-numeric: tabular-nums; }
+.mem .row > span em { font: normal 600 0.9375rem/1.4 var(--mono); }
+.mem .track { height: 14px; border-radius: 7px; background: var(--code); overflow: hidden; }
+.mem .fill { display: block; height: 100%; border-radius: 7px; background: var(--bar); }
+.mem .fill.dim { background: var(--bar-dim); }
+.principle { margin-top: 2rem; padding-left: 1.25rem; color: var(--muted); }
+.principle li { padding: 0.25rem 0; }
+
+.dl { margin-top: 2rem; display: grid; gap: 0.75rem; }
+.dl a {
+  display: grid; gap: 0.25rem; padding: 1rem 1.125rem; border-radius: 12px; background: var(--panel);
+  color: var(--ink); text-decoration: none; box-shadow: 0 0 0 1px var(--rule);
+  transition-property: box-shadow, scale; transition-duration: 150ms; transition-timing-function: ease-out;
+}
+.dl a:hover { box-shadow: 0 0 0 2px var(--accent); }
+.dl a:active { scale: 0.98; }
+.dl strong { font-weight: 700; }
+.dl span { font: 400 0.8125rem/1.5 var(--mono); color: var(--muted); overflow-wrap: anywhere; }
+.steps { margin-top: 2.5rem; display: grid; gap: 1.5rem; }
+.steps h3 { font-size: 1.125rem; margin-bottom: 0.5rem; }
+.steps ol { margin: 0; padding-left: 1.25rem; color: var(--muted); }
+.steps li { padding: 0.125rem 0; }
+
+footer { border-top: 1px solid var(--rule); padding: 2rem 0 3rem; color: var(--muted); font-size: 0.9375rem; }
+footer .wrap { display: flex; flex-wrap: wrap; gap: 0.5rem 1.5rem; justify-content: space-between; }
+
+@media (min-width: 52rem) {
+  .hero .wrap { grid-template-columns: 1fr 1.1fr; }
+  .keys div { grid-template-columns: 16rem 1fr; gap: 1.5rem; align-items: baseline; }
+  .dl { grid-template-columns: repeat(3, 1fr); }
+  .steps { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 3rem; }
+  .loupe { width: 11rem; height: 11rem; right: -1.25rem; }
+  .loupe-label { right: 10.5rem; }
+}
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="wrap">
+    <a class="brand" href="#top"><img src="icon.png" alt="" width="32" height="32">Viewer</a>
+    <nav aria-label="頁內導覽">
+      <a href="#use">操作</a>
+      <a href="#memory">記憶體</a>
+      <a href="#download">下載</a>
+    </nav>
+  </div>
+</header>
+
+<main id="top">
+<section class="hero">
+  <div class="wrap">
+    <div>
+      <p class="eyebrow">macOS · Windows · v0.1.0</p>
+      <h1>看圖，<br><span>只看圖。</span></h1>
+      <p class="lead">雙擊就開，方向鍵翻同一個資料夾，滾輪縮放。不做編輯、批次處理、縮圖牆，用 Rust 寫成，一次只留一張圖的像素在記憶體裡。</p>
+      <div class="cta">
+        <a class="btn primary" href="#download">下載 v0.1.0</a>
+        <a class="btn ghost" href="https://github.com/linzeyan/viewer">GitHub</a>
+      </div>
+      <p class="meta">JPEG · PNG · GIF · WebP · BMP · TIFF · SVG</p>
+    </div>
+    <div class="stage">
+      <div class="window">
+        <div class="titlebar"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span><b>sunrise.jpg — 3 / 42</b></div>
+        <svg viewBox="0 0 640 480" role="img" aria-label="Viewer 視窗中的風景圖：藍紫色天空、太陽與兩座山">
+          <defs>
+            <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#4C8DF6"/><stop offset="1" stop-color="#4338CA"/></linearGradient>
+            <linearGradient id="far" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#A5B4FC"/><stop offset="1" stop-color="#6366F1"/></linearGradient>
+            <linearGradient id="near" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFFFFF"/><stop offset="1" stop-color="#C7D2FE"/></linearGradient>
+          </defs>
+          <rect width="640" height="480" fill="url(#sky)"/>
+          <circle cx="440" cy="190" r="80" fill="#FDE68A"/>
+          <path d="M-34 480 L190 160 L414 480Z" fill="url(#far)"/>
+          <path d="M304 480 L430 300 L556 480Z" fill="url(#near)"/>
+          <rect x="360" y="230" width="120" height="120" fill="none" stroke="#fff" stroke-width="3" stroke-dasharray="8 6"/>
+        </svg>
+      </div>
+      <span class="loupe-label" aria-hidden="true">3200%</span>
+      <div class="loupe">
+        <svg viewBox="0 0 120 120" shape-rendering="crispEdges" role="img" aria-label="放大到 3200% 時可以看到一格一格的像素"><rect x="0" y="0" width="10" height="10" fill="#4863E0"/><rect x="10" y="0" width="10" height="10" fill="#FDE68A"/><rect x="20" y="0" width="10" height="10" fill="#FDE68A"/><rect x="30" y="0" width="10" height="10" fill="#FDE68A"/><rect x="40" y="0" width="10" height="10" fill="#FDE68A"/><rect x="50" y="0" width="10" height="10" fill="#FDE68A"/><rect x="60" y="0" width="10" height="10" fill="#FDE68A"/><rect x="70" y="0" width="10" height="10" fill="#FDE68A"/><rect x="80" y="0" width="10" height="10" fill="#FDE68A"/><rect x="90" y="0" width="10" height="10" fill="#FDE68A"/><rect x="100" y="0" width="10" height="10" fill="#FDE68A"/><rect x="110" y="0" width="10" height="10" fill="#FDE68A"/><rect x="0" y="10" width="10" height="10" fill="#4762E0"/><rect x="10" y="10" width="10" height="10" fill="#4762E0"/><rect x="20" y="10" width="10" height="10" fill="#FDE68A"/><rect x="30" y="10" width="10" height="10" fill="#FDE68A"/><rect x="40" y="10" width="10" height="10" fill="#FDE68A"/><rect x="50" y="10" width="10" height="10" fill="#FDE68A"/><rect x="60" y="10" width="10" height="10" fill="#FDE68A"/><rect x="70" y="10" width="10" height="10" fill="#FDE68A"/><rect x="80" y="10" width="10" height="10" fill="#FDE68A"/><rect x="90" y="10" width="10" height="10" fill="#FDE68A"/><rect x="100" y="10" width="10" height="10" fill="#FDE68A"/><rect x="110" y="10" width="10" height="10" fill="#FDE68A"/><rect x="0" y="20" width="10" height="10" fill="#4760DF"/><rect x="10" y="20" width="10" height="10" fill="#4760DF"/><rect x="20" y="20" width="10" height="10" fill="#4760DF"/><rect x="30" y="20" width="10" height="10" fill="#FDE68A"/><rect x="40" y="20" width="10" height="10" fill="#FDE68A"/><rect x="50" y="20" width="10" height="10" fill="#FDE68A"/><rect x="60" y="20" width="10" height="10" fill="#FDE68A"/><rect x="70" y="20" width="10" height="10" fill="#FDE68A"/><rect x="80" y="20" width="10" height="10" fill="#FDE68A"/><rect x="90" y="20" width="10" height="10" fill="#FDE68A"/><rect x="100" y="20" width="10" height="10" fill="#FDE68A"/><rect x="110" y="20" width="10" height="10" fill="#FDE68A"/><rect x="0" y="30" width="10" height="10" fill="#475EDE"/><rect x="10" y="30" width="10" height="10" fill="#475EDE"/><rect x="20" y="30" width="10" height="10" fill="#475EDE"/><rect x="30" y="30" width="10" height="10" fill="#475EDE"/><rect x="40" y="30" width="10" height="10" fill="#475EDE"/><rect x="50" y="30" width="10" height="10" fill="#FDE68A"/><rect x="60" y="30" width="10" height="10" fill="#FDE68A"/><rect x="70" y="30" width="10" height="10" fill="#FDE68A"/><rect x="80" y="30" width="10" height="10" fill="#FDE68A"/><rect x="90" y="30" width="10" height="10" fill="#FDE68A"/><rect x="100" y="30" width="10" height="10" fill="#FDE68A"/><rect x="110" y="30" width="10" height="10" fill="#475EDE"/><rect x="0" y="40" width="10" height="10" fill="#475CDD"/><rect x="10" y="40" width="10" height="10" fill="#475CDD"/><rect x="20" y="40" width="10" height="10" fill="#475CDD"/><rect x="30" y="40" width="10" height="10" fill="#475CDD"/><rect x="40" y="40" width="10" height="10" fill="#475CDD"/><rect x="50" y="40" width="10" height="10" fill="#475CDD"/><rect x="60" y="40" width="10" height="10" fill="#475CDD"/><rect x="70" y="40" width="10" height="10" fill="#475CDD"/><rect x="80" y="40" width="10" height="10" fill="#475CDD"/><rect x="90" y="40" width="10" height="10" fill="#475CDD"/><rect x="100" y="40" width="10" height="10" fill="#475CDD"/><rect x="110" y="40" width="10" height="10" fill="#475CDD"/><rect x="0" y="50" width="10" height="10" fill="#475BDC"/><rect x="10" y="50" width="10" height="10" fill="#475BDC"/><rect x="20" y="50" width="10" height="10" fill="#475BDC"/><rect x="30" y="50" width="10" height="10" fill="#475BDC"/><rect x="40" y="50" width="10" height="10" fill="#475BDC"/><rect x="50" y="50" width="10" height="10" fill="#475BDC"/><rect x="60" y="50" width="10" height="10" fill="#475BDC"/><rect x="70" y="50" width="10" height="10" fill="#475BDC"/><rect x="80" y="50" width="10" height="10" fill="#475BDC"/><rect x="90" y="50" width="10" height="10" fill="#475BDC"/><rect x="100" y="50" width="10" height="10" fill="#475BDC"/><rect x="110" y="50" width="10" height="10" fill="#475BDC"/><rect x="0" y="60" width="10" height="10" fill="#4659DB"/><rect x="10" y="60" width="10" height="10" fill="#4659DB"/><rect x="20" y="60" width="10" height="10" fill="#4659DB"/><rect x="30" y="60" width="10" height="10" fill="#4659DB"/><rect x="40" y="60" width="10" height="10" fill="#4659DB"/><rect x="50" y="60" width="10" height="10" fill="#4659DB"/><rect x="60" y="60" width="10" height="10" fill="#4659DB"/><rect x="70" y="60" width="10" height="10" fill="#4659DB"/><rect x="80" y="60" width="10" height="10" fill="#4659DB"/><rect x="90" y="60" width="10" height="10" fill="#4659DB"/><rect x="100" y="60" width="10" height="10" fill="#4659DB"/><rect x="110" y="60" width="10" height="10" fill="#4659DB"/><rect x="0" y="70" width="10" height="10" fill="#4657DA"/><rect x="10" y="70" width="10" height="10" fill="#4657DA"/><rect x="20" y="70" width="10" height="10" fill="#4657DA"/><rect x="30" y="70" width="10" height="10" fill="#4657DA"/><rect x="40" y="70" width="10" height="10" fill="#4657DA"/><rect x="50" y="70" width="10" height="10" fill="#4657DA"/><rect x="60" y="70" width="10" height="10" fill="#4657DA"/><rect x="70" y="70" width="10" height="10" fill="#4657DA"/><rect x="80" y="70" width="10" height="10" fill="#4657DA"/><rect x="90" y="70" width="10" height="10" fill="#4657DA"/><rect x="100" y="70" width="10" height="10" fill="#4657DA"/><rect x="110" y="70" width="10" height="10" fill="#4657DA"/><rect x="0" y="80" width="10" height="10" fill="#4655D9"/><rect x="10" y="80" width="10" height="10" fill="#4655D9"/><rect x="20" y="80" width="10" height="10" fill="#4655D9"/><rect x="30" y="80" width="10" height="10" fill="#4655D9"/><rect x="40" y="80" width="10" height="10" fill="#4655D9"/><rect x="50" y="80" width="10" height="10" fill="#4655D9"/><rect x="60" y="80" width="10" height="10" fill="#FAFBFF"/><rect x="70" y="80" width="10" height="10" fill="#FAFBFF"/><rect x="80" y="80" width="10" height="10" fill="#4655D9"/><rect x="90" y="80" width="10" height="10" fill="#4655D9"/><rect x="100" y="80" width="10" height="10" fill="#4655D9"/><rect x="110" y="80" width="10" height="10" fill="#4655D9"/><rect x="0" y="90" width="10" height="10" fill="#4653D8"/><rect x="10" y="90" width="10" height="10" fill="#4653D8"/><rect x="20" y="90" width="10" height="10" fill="#4653D8"/><rect x="30" y="90" width="10" height="10" fill="#4653D8"/><rect x="40" y="90" width="10" height="10" fill="#4653D8"/><rect x="50" y="90" width="10" height="10" fill="#F7F9FF"/><rect x="60" y="90" width="10" height="10" fill="#F7F9FF"/><rect x="70" y="90" width="10" height="10" fill="#F7F9FF"/><rect x="80" y="90" width="10" height="10" fill="#F7F9FF"/><rect x="90" y="90" width="10" height="10" fill="#4653D8"/><rect x="100" y="90" width="10" height="10" fill="#4653D8"/><rect x="110" y="90" width="10" height="10" fill="#4653D8"/><rect x="0" y="100" width="10" height="10" fill="#4652D7"/><rect x="10" y="100" width="10" height="10" fill="#4652D7"/><rect x="20" y="100" width="10" height="10" fill="#4652D7"/><rect x="30" y="100" width="10" height="10" fill="#4652D7"/><rect x="40" y="100" width="10" height="10" fill="#4652D7"/><rect x="50" y="100" width="10" height="10" fill="#F4F6FF"/><rect x="60" y="100" width="10" height="10" fill="#F4F6FF"/><rect x="70" y="100" width="10" height="10" fill="#F4F6FF"/><rect x="80" y="100" width="10" height="10" fill="#F4F6FF"/><rect x="90" y="100" width="10" height="10" fill="#4652D7"/><rect x="100" y="100" width="10" height="10" fill="#4652D7"/><rect x="110" y="100" width="10" height="10" fill="#4652D7"/><rect x="0" y="110" width="10" height="10" fill="#4650D6"/><rect x="10" y="110" width="10" height="10" fill="#4650D6"/><rect x="20" y="110" width="10" height="10" fill="#4650D6"/><rect x="30" y="110" width="10" height="10" fill="#4650D6"/><rect x="40" y="110" width="10" height="10" fill="#F1F4FF"/><rect x="50" y="110" width="10" height="10" fill="#F1F4FF"/><rect x="60" y="110" width="10" height="10" fill="#F1F4FF"/><rect x="70" y="110" width="10" height="10" fill="#F1F4FF"/><rect x="80" y="110" width="10" height="10" fill="#F1F4FF"/><rect x="90" y="110" width="10" height="10" fill="#F1F4FF"/><rect x="100" y="110" width="10" height="10" fill="#4650D6"/><rect x="110" y="110" width="10" height="10" fill="#4650D6"/></svg>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="block" id="use">
+  <div class="wrap">
+    <p class="eyebrow">操作</p>
+    <h2>手不離開鍵盤和滾輪</h2>
+    <p class="intro">開啟一張圖，同資料夾裡所有支援的圖檔會依檔名自然排序（<code>img2</code> 排在 <code>img10</code> 前面），跟 Finder、檔案總管的預設順序一致。</p>
+    <dl class="keys">
+      <div><dt><kbd>←</kbd><kbd>↑</kbd></dt><dd>上一張。到了資料夾開頭就停住，不循環。</dd></div>
+      <div><dt><kbd>→</kbd><kbd>↓</kbd></dt><dd>下一張。方向鍵永遠切換圖檔，不受縮放狀態影響。</dd></div>
+      <div><dt class="plain">滾輪</dt><dd>以游標為中心縮放，每格 ×1.1，最大 3200%。超過 100% 會直接看到像素格。</dd></div>
+      <div><dt class="plain">觸控板捏合（macOS）</dt><dd>以捏合中心縮放。這段程式已接上，但尚未用實體觸控板實測。</dd></div>
+      <div><dt class="plain">拖曳</dt><dd>圖比視窗大時平移。</dd></div>
+      <div><dt class="plain">雙擊</dt><dd>在「適配視窗」和 100% 之間切換。</dd></div>
+    </dl>
+  </div>
+</section>
+
+<section class="block" id="formats">
+  <div class="wrap">
+    <p class="eyebrow">格式</p>
+    <h2>常見圖檔都能開</h2>
+    <ul class="formats">
+      <li><b>JPEG</b><small>jpg jpeg jpe jfif · 套用 EXIF 方向</small></li>
+      <li><b>PNG</b><small>png · APNG 只顯示第一格</small></li>
+      <li><b>GIF</b><small>gif · 動畫播放</small></li>
+      <li><b>WebP</b><small>webp · 動畫播放</small></li>
+      <li><b>BMP</b><small>bmp</small></li>
+      <li><b>TIFF</b><small>tif tiff · 只顯示第一頁</small></li>
+      <li><b>SVG</b><small>svg · 依目前倍率重新點陣化，放大仍銳利</small></li>
+    </ul>
+    <p class="notes">不支援 HEIC／HEIF、AVIF、相機 RAW，也沒有 ICC 色彩管理（Display P3 照片的顏色會偏淡）。解碼失敗時視窗會顯示檔名和原因，方向鍵照樣能離開。</p>
+  </div>
+</section>
+
+<section class="block" id="memory">
+  <div class="wrap">
+    <p class="eyebrow">記憶體</p>
+    <h2>任何時刻只留一張圖</h2>
+    <p class="intro">用軟體算繪器，不讓 GPU 算繪器替每張圖留好幾份副本。下面是設計目標（macOS，phys_footprint），實測都在目標內。</p>
+    <div class="mem" role="img" aria-label="記憶體目標：空視窗約 49 MB、全螢幕適配大照片 120 MB 以內、放大 48MP 照片 320 MB 以內">
+      <div class="row"><span>空視窗<em>49 MB</em></span><span class="track"><i class="fill dim" style="width:15.3%"></i></span></div>
+      <div class="row"><span>Retina 全螢幕適配一張大照片<em>≤ 120 MB</em></span><span class="track"><i class="fill" style="width:37.5%"></i></span></div>
+      <div class="row"><span>放大 48MP 照片<em>≤ 320 MB</em></span><span class="track"><i class="fill" style="width:100%"></i></span></div>
+    </div>
+    <ul class="principle">
+      <li>適配時只留「視窗大小」的縮小版，原圖解完就丟。</li>
+      <li>放大超過縮小版解析度時才重解一次原圖。</li>
+      <li>切換圖檔時全部釋放，不預讀鄰近的圖；連按方向鍵只有最後一張會顯示。</li>
+      <li>GIF、WebP 動畫串流解碼，只留合成畫布和目前這一格。</li>
+    </ul>
+  </div>
+</section>
+
+<section class="block" id="download">
+  <div class="wrap">
+    <p class="eyebrow">下載 · v0.1.0</p>
+    <h2>安裝</h2>
+    <div class="steps">
+      <div>
+        <h3>macOS（Homebrew）</h3>
+        <pre><code>brew install --cask linzeyan/tools/viewer
+xattr -dr com.apple.quarantine /Applications/Viewer.app</code></pre>
+      </div>
+      <div>
+        <h3>Windows（Scoop）</h3>
+        <pre><code>scoop bucket add linzeyan https://github.com/linzeyan/homebrew-tools
+scoop install linzeyan/viewer</code></pre>
+        <p>安裝時會自動寫入檔案關聯，移除時自動清掉。</p>
+      </div>
+    </div>
+    <h3 style="margin-top: 2.5rem">或從 GitHub Releases 下載</h3>
+    <div class="dl">
+      <a href="https://github.com/linzeyan/viewer/releases/download/v0.1.0/Viewer-0.1.0-macos-arm64.zip"><strong>macOS</strong><span>Apple Silicon · Viewer-0.1.0-macos-arm64.zip · 6.8 MB</span></a>
+      <a href="https://github.com/linzeyan/viewer/releases/download/v0.1.0/viewer-0.1.0-windows-x64.exe"><strong>Windows x64</strong><span>viewer-0.1.0-windows-x64.exe · 16.1 MB</span></a>
+      <a href="https://github.com/linzeyan/viewer/releases/download/v0.1.0/viewer-0.1.0-windows-arm64.exe"><strong>Windows ARM64</strong><span>viewer-0.1.0-windows-arm64.exe · 13.2 MB</span></a>
+    </div>
+    <div class="steps">
+      <div>
+        <h3>macOS</h3>
+        <ol>
+          <li>解壓縮後把 <code>Viewer.app</code> 拖進「應用程式」。</li>
+          <li>只有 ad-hoc 簽章、沒有公證：第一次開啟到「系統設定 › 隱私權與安全性」按「強制打開」。</li>
+          <li>設成預設：Finder「取得資訊 › 打開檔案的應用程式 › 全部更改」。</li>
+        </ol>
+      </div>
+      <div>
+        <h3>Windows</h3>
+        <ol>
+          <li>單一 exe，不需要安裝程式，放在固定的位置。</li>
+          <li>執行 <code>viewer.exe --register</code> 寫入目前使用者的檔案關聯。</li>
+          <li>在「開啟檔案 › 選擇其他應用程式 › 一律使用」選一次 Viewer。要移除先執行 <code>--unregister</code>。</li>
+        </ol>
+      </div>
+    </div>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>Viewer v0.1.0 · GPL-3.0-only · 介面使用 <a href="https://slint.dev">Slint</a></span>
+    <span><a href="https://github.com/linzeyan/viewer">GitHub</a> · <a href="https://github.com/linzeyan/viewer/releases">所有版本</a></span>
+  </div>
+</footer>
+</body>
+</html>
