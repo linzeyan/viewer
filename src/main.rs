@@ -11,7 +11,10 @@ mod open_files;
 #[cfg(windows)]
 mod register;
 mod render;
+#[cfg(all(test, target_os = "macos"))]
+mod stress;
 mod viewport;
+mod worker;
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -25,7 +28,7 @@ use slint::winit_030::{EventResult, WinitWindowAccessor};
 use decode::{DecodeError, Request, Target};
 use folder::Folder;
 use render::{Pixels, Quality, Source};
-use viewport::{Size, Viewport};
+use viewport::{ImageRect, ScreenRect, Size, Viewport};
 
 slint::include_modules!();
 
@@ -47,9 +50,20 @@ struct Shown {
     full_requested: bool,
 }
 
+/// A settled view to draw smoothly on the render thread.
+struct Redraw {
+    view: u64,
+    source: Source,
+    region: ImageRect,
+    screen: ScreenRect,
+}
+
 struct App {
     ui: MainWindow,
     decoder: mpsc::Sender<Request>,
+    renderer: mpsc::Sender<Redraw>,
+    /// Bumped whenever the window shows something else; smooth redraws of older views are dropped.
+    view: u64,
     folder: Option<Folder>,
     /// Bumped on every navigation; decode results from older generations are dropped.
     generation: u64,
@@ -64,6 +78,8 @@ struct App {
     redecode: slint::Timer,
     animation: Option<mpsc::Receiver<anim::Frame>>,
     next_frame: slint::Timer,
+    /// Minimized, or covered by other windows: animations wait.
+    hidden: bool,
 }
 
 thread_local! {
@@ -146,6 +162,7 @@ impl App {
         match result {
             Ok(source) => {
                 let window = self.window_size();
+                let mut new_image = false;
                 match &mut self.shown {
                     // A re-decode of the image on screen: keep the user's zoom and position.
                     Some(shown) if shown.generation == generation => {
@@ -155,6 +172,7 @@ impl App {
                         shown.source = source;
                     }
                     _ => {
+                        new_image = true;
                         if let Some(path) = self.folder.as_ref().and_then(Folder::current)
                             && anim::may_animate(path)
                         {
@@ -173,7 +191,10 @@ impl App {
                     }
                 }
                 self.ui.set_message("".into());
-                self.present(Quality::Smooth);
+                if new_image || self.shows_whole_source() {
+                    self.present(Quality::Fast);
+                }
+                self.refine();
             }
             Err(DecodeError::NotFound) => {
                 if let Some(folder) = &mut self.folder {
@@ -232,13 +253,16 @@ impl App {
         let window = self.window_size();
         let Some(shown) = &mut self.shown else { return };
         shown.viewport.set_window(window);
-        self.present(Quality::Fast);
+        self.preview();
         self.redecode.start(slint::TimerMode::SingleShot, REDECODE_DELAY, || {
             with_app(App::redecode_if_needed)
         });
     }
 
     fn show_next_frame(&mut self) {
+        if self.hidden {
+            return;
+        }
         let Some(frames) = &self.animation else { return };
         let wait = match frames.try_recv() {
             Ok(frame) => {
@@ -266,6 +290,14 @@ impl App {
         self.next_frame.start(slint::TimerMode::SingleShot, wait, || {
             with_app(App::show_next_frame)
         });
+    }
+
+    fn set_hidden(&mut self, hidden: bool) {
+        if self.hidden && !hidden {
+            self.hidden = false;
+            self.show_next_frame();
+        }
+        self.hidden = hidden;
     }
 
     fn zoom_by(&mut self, wheel_delta: f32, x: f32, y: f32) {
@@ -309,7 +341,7 @@ impl App {
             shown.full_requested = true;
             self.request(Target::Full);
         }
-        self.present(Quality::Fast);
+        self.preview();
     }
 
     /// After a resize the fitted copy may be too small (blurry) or too large (wasted memory).
@@ -324,21 +356,56 @@ impl App {
         }
     }
 
+    /// Draws fast now, and smoothly once the view has been still for a moment.
+    fn preview(&mut self) {
+        self.present(Quality::Fast);
+        self.refine.start(slint::TimerMode::SingleShot, REFINE_DELAY, || with_app(App::refine));
+    }
+
+    /// The decoded copy is exactly what the window shows, so it needs no resampling.
+    fn shows_whole_source(&self) -> bool {
+        self.shown.as_ref().is_some_and(|shown| {
+            let pixels = &shown.source.pixels;
+            shown.viewport.is_fitted()
+                && shown
+                    .viewport
+                    .visible()
+                    .is_some_and(|(_, screen)| (screen.w, screen.h) == (pixels.width(), pixels.height()))
+        })
+    }
+
+    /// Redraws the current view smoothly on the render thread: a complex SVG takes seconds.
+    fn refine(&mut self) {
+        if self.shows_whole_source() {
+            return;
+        }
+        let Some(shown) = &self.shown else { return };
+        let Some((region, screen)) = shown.viewport.visible() else { return };
+        let _ = self.renderer.send(Redraw {
+            view: self.view,
+            source: shown.source.clone(),
+            region,
+            screen,
+        });
+    }
+
+    fn on_redrawn(&mut self, view: u64, pixels: Pixels) {
+        if view == self.view {
+            self.ui.set_frame(pixels.to_image());
+        }
+    }
+
     /// Draws the visible part of the image at window resolution.
     fn present(&mut self, quality: Quality) {
+        self.view += 1;
         let Some(shown) = &self.shown else { return };
         let Some((region, screen)) = shown.viewport.visible() else {
             self.ui.set_frame(slint::Image::default());
             return;
         };
         let source = &shown.source;
-        let pixels = if (screen.w, screen.h) == (source.pixels.width(), source.pixels.height())
-            && shown.viewport.is_fitted()
-        {
-            // The fitted copy is exactly what the window shows: share it instead of copying.
+        let pixels = if self.shows_whole_source() {
             source.pixels.clone()
-        } else if let (Quality::Smooth, Some(vector)) = (quality, &source.vector) {
-            render::rasterize(vector, region, screen.w, screen.h)
         } else {
             render::render(source, region, screen.w, screen.h, quality)
         };
@@ -349,14 +416,10 @@ impl App {
         self.ui.set_frame_y(screen.y as f32 / scale);
         self.ui.set_frame_width(screen.w as f32 / scale);
         self.ui.set_frame_height(screen.h as f32 / scale);
-        if quality == Quality::Fast {
-            self.refine.start(slint::TimerMode::SingleShot, REFINE_DELAY, || {
-                with_app(|app| app.present(Quality::Smooth))
-            });
-        }
     }
 
-    fn show_message(&self, text: &str) {
+    fn show_message(&mut self, text: &str) {
+        self.view += 1;
         self.ui.set_frame(slint::Image::default());
         self.ui.set_message(text.into());
     }
@@ -409,16 +472,27 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_pinch_started(|| with_app(App::pinch_started));
     ui.on_pinch(|scale, x, y| with_app(|app| app.pinch(scale, x, y)));
 
-    let decoder = decode::spawn_worker(|generation, result| {
+    let decoder = worker::spawn("decode", |request: Request| {
+        let result = decode::decode(&request.path, request.target);
         let _ = slint::invoke_from_event_loop(move || {
-            with_app(|app| app.on_decoded(generation, result))
+            with_app(|app| app.on_decoded(request.generation, result))
         });
+    });
+    let renderer = worker::spawn("render", |redraw: Redraw| {
+        let Redraw { view, source, region, screen } = redraw;
+        let pixels = match &source.vector {
+            Some(vector) => render::rasterize(vector, region, screen.w, screen.h),
+            None => render::render(&source, region, screen.w, screen.h, Quality::Smooth),
+        };
+        let _ = slint::invoke_from_event_loop(move || with_app(|app| app.on_redrawn(view, pixels)));
     });
 
     APP.with_borrow_mut(|app| {
         *app = Some(App {
             ui: ui.clone_strong(),
             decoder,
+            renderer,
+            view: 0,
             folder: None,
             generation: 0,
             direction: 1,
@@ -430,6 +504,7 @@ fn main() -> Result<(), slint::PlatformError> {
             redecode: slint::Timer::default(),
             animation: None,
             next_frame: slint::Timer::default(),
+            hidden: false,
         })
     });
 
@@ -447,9 +522,21 @@ fn main() -> Result<(), slint::PlatformError> {
     // Moving the window to a display with another scale factor keeps its logical size,
     // so `changed width` doesn't fire, yet the image must be redrawn at the new density.
     ui.window().on_winit_window_event(|_, event| {
-        if let WindowEvent::ScaleFactorChanged { .. } = event {
-            // Slint applies the new factor after this filter returns.
-            slint::Timer::single_shot(Duration::ZERO, || with_app(App::on_resized));
+        // Slint applies the change after this filter returns.
+        let later = |f: fn(&mut App)| slint::Timer::single_shot(Duration::ZERO, move || with_app(f));
+        match event {
+            WindowEvent::ScaleFactorChanged { .. } => later(App::on_resized),
+            WindowEvent::Occluded(true) => later(|app| app.set_hidden(true)),
+            WindowEvent::Occluded(false) => later(|app| app.set_hidden(false)),
+            // Windows reports minimizing as an empty size, never as `Occluded`.
+            WindowEvent::Resized(size) if cfg!(windows) => {
+                if size.width == 0 || size.height == 0 {
+                    later(|app| app.set_hidden(true));
+                } else {
+                    later(|app| app.set_hidden(false));
+                }
+            }
+            _ => {}
         }
         EventResult::Propagate
     });

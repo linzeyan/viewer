@@ -80,8 +80,6 @@ pub enum Quality {
     Fast,
     /// Once the view settles.
     Smooth,
-    /// One-off downscale on the decode thread.
-    Best,
 }
 
 /// Resamples `region` (full-resolution coordinates) of `source` into a `w`×`h` buffer.
@@ -127,7 +125,7 @@ pub fn rasterize(vector: &Vector, region: ImageRect, w: u32, h: u32) -> Pixels {
     Pixels::Rgba(out)
 }
 
-pub fn resample(
+fn resample(
     pixels: &Pixels,
     (left, top, width, height): (f64, f64, f64, f64),
     w: u32,
@@ -141,7 +139,6 @@ pub fn resample(
     let alg = match quality {
         Quality::Fast => fr::ResizeAlg::Nearest,
         Quality::Smooth => fr::ResizeAlg::Convolution(fr::FilterType::Bilinear),
-        Quality::Best => fr::ResizeAlg::Convolution(fr::FilterType::Lanczos3),
     };
     let options = fr::ResizeOptions::new()
         .resize_alg(alg)

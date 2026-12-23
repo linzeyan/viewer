@@ -1,14 +1,20 @@
+use std::error::Error;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, mpsc};
+use std::sync::{Arc, OnceLock};
 
+use fast_image_resize as fr;
 use image::metadata::Orientation;
 use image::{ColorType, DynamicImage, ImageDecoder, ImageReader};
 use resvg::usvg;
 use resvg::usvg::fontdb;
 use slint::{Rgb8Pixel, Rgba8Pixel, SharedPixelBuffer};
 
-use crate::render::{Pixels, Quality, Source, Vector, rasterize, resample};
+use crate::render::{Pixels, Source, Vector, rasterize};
 use crate::viewport::{ImageRect, Size, Viewport};
+
+/// About 3 GB decoded, five times the largest phone photo. Checked before allocating: a
+/// damaged header can claim any size.
+const MAX_PIXELS: u64 = 1_000_000_000;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Target {
@@ -30,28 +36,6 @@ pub struct Request {
     pub target: Target,
 }
 
-/// Starts the decode thread. `done` runs on that thread with each result.
-///
-/// Requests queued behind a newer one are skipped: holding an arrow key only decodes
-/// the image the user stops on.
-pub fn spawn_worker(
-    done: impl Fn(u64, Result<Source, DecodeError>) + Send + 'static,
-) -> mpsc::Sender<Request> {
-    let (tx, rx) = mpsc::channel::<Request>();
-    std::thread::Builder::new()
-        .name("decode".into())
-        .spawn(move || {
-            while let Ok(mut request) = rx.recv() {
-                while let Ok(newer) = rx.try_recv() {
-                    request = newer;
-                }
-                done(request.generation, decode(&request.path, request.target));
-            }
-        })
-        .expect("spawn decode thread");
-    tx
-}
-
 pub fn is_svg(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
@@ -62,33 +46,67 @@ pub fn decode(path: &Path, target: Target) -> Result<Source, DecodeError> {
     if is_svg(path) {
         return decode_svg(path, target);
     }
-    let pixels = decode_full(path)?;
-    let full = Size {
-        w: pixels.width() as f64,
-        h: pixels.height() as f64,
-    };
-    let source = |pixels| Source {
-        pixels,
-        full,
-        vector: None,
-    };
-    let Target::Fit { window, .. } = target else {
-        return Ok(source(pixels));
-    };
-    let Some((_, screen)) = Viewport::fit(full, window).visible() else {
-        return Ok(source(pixels));
-    };
-    if screen.w >= pixels.width() && screen.h >= pixels.height() {
-        return Ok(source(pixels));
+    match target {
+        Target::Fit { window, .. } => decode_fitted(path, window),
+        Target::Full => decode_full(path),
     }
-    // The full-size buffer is dropped on return; only the window-sized copy stays.
-    let pixels = resample(&pixels, (0.0, 0.0, full.w, full.h), screen.w, screen.h, Quality::Best);
-    Ok(source(pixels))
+}
+
+/// Only the window-sized copy is kept. It is scaled in the file's own pixel format and turned
+/// upright afterwards, so the original exists once however it is stored.
+fn decode_fitted(path: &Path, window: Size) -> Result<Source, DecodeError> {
+    let mut decoder = open(path)?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut image = DynamicImage::from_decoder(decoder).map_err(failed)?;
+    let on_side = matches!(
+        orientation,
+        Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Rotate90FlipH
+            | Orientation::Rotate270FlipH
+    );
+    let turn = |(w, h)| if on_side { (h, w) } else { (w, h) };
+    let (w, h) = turn((image.width(), image.height()));
+    let full = Size { w: w as f64, h: h as f64 };
+    if let Some((_, screen)) = Viewport::fit(full, window).visible()
+        && (screen.w < w || screen.h < h)
+    {
+        let (w, h) = turn((screen.w, screen.h));
+        image = shrink(image, w, h).map_err(|e| DecodeError::Failed(e.to_string()))?;
+    }
+    image.apply_orientation(orientation);
+    Ok(Source { pixels: to_pixels(image), full, vector: None })
+}
+
+fn shrink(mut image: DynamicImage, w: u32, h: u32) -> Result<DynamicImage, Box<dyn Error>> {
+    let color = image.color();
+    // 16-bit and float files: the resizer's own scratch space would be as deep as they are.
+    if color.bytes_per_pixel() > 4 {
+        image = if color.has_alpha() {
+            image.into_rgba8().into()
+        } else {
+            image.into_rgb8().into()
+        };
+    }
+    let mut small = DynamicImage::new(w, h, image.color());
+    let options = fr::ResizeOptions::new()
+        .resize_alg(fr::ResizeAlg::Convolution(fr::FilterType::Lanczos3))
+        .use_alpha(false);
+    // Weighting by alpha here instead of in the resizer, which copies the whole image for it.
+    let alpha = fr::MulDiv::new();
+    if color.has_alpha() {
+        alpha.multiply_alpha_inplace(&mut image)?;
+    }
+    fr::Resizer::new().resize(&image, &mut small, &options)?;
+    if color.has_alpha() {
+        alpha.divide_alpha_inplace(&mut small)?;
+    }
+    Ok(small)
 }
 
 fn decode_svg(path: &Path, target: Target) -> Result<Source, DecodeError> {
     let data = std::fs::read(path).map_err(io_error)?;
-    let tree = usvg::Tree::from_data(&data, svg_options())
+    let tree = usvg::Tree::from_data(&data, &svg_options(FALLBACK_FAMILY))
         .map_err(|e| DecodeError::Failed(e.to_string()))?;
     let (window, units) = match target {
         Target::Fit { window, scale } => (Some(window), scale),
@@ -127,30 +145,40 @@ const FALLBACK_FAMILY: &str = "Microsoft JhengHei";
 #[cfg(not(windows))]
 const FALLBACK_FAMILY: &str = "PingFang TC";
 
-/// System fonts are loaded once, on first use: few SVGs contain text, and scanning
-/// the font directories takes tens of milliseconds.
-fn svg_options() -> &'static usvg::Options<'static> {
-    static OPTIONS: OnceLock<usvg::Options<'static>> = OnceLock::new();
-    OPTIONS.get_or_init(|| svg_options_with(FALLBACK_FAMILY))
+/// Loaded once, the first time an SVG has text: few do, and scanning the font directories
+/// takes tens of milliseconds.
+fn system_fonts() -> Arc<fontdb::Database> {
+    static FONTS: OnceLock<Arc<fontdb::Database>> = OnceLock::new();
+    let load = || {
+        let mut fonts = fontdb::Database::new();
+        fonts.load_system_fonts();
+        Arc::new(fonts)
+    };
+    FONTS.get_or_init(load).clone()
 }
 
 /// Takes the family as a parameter so tests can use one that the machine has: CI runners
 /// don't install PingFang.
-fn svg_options_with(fallback: &'static str) -> usvg::Options<'static> {
-    let mut options = usvg::Options::default();
-    options.fontdb_mut().load_system_fonts();
-    options.font_family = fallback.to_owned();
-    options.font_resolver = usvg::FontResolver {
-        select_font: Box::new(move |font, db| select_font(font, db, fallback)),
-        select_fallback: select_fallback(fallback),
-    };
-    options
+fn svg_options(fallback: &'static str) -> usvg::Options<'static> {
+    usvg::Options {
+        font_family: fallback.to_owned(),
+        font_resolver: usvg::FontResolver {
+            select_font: Box::new(move |font, db| {
+                if db.is_empty() {
+                    *db = system_fonts();
+                }
+                select_font(font, db, fallback)
+            }),
+            select_fallback: select_fallback(fallback),
+        },
+        ..Default::default()
+    }
 }
 
 /// usvg's default selector, with the fallback family tried before its last resort (serif).
 fn select_font(
     font: &usvg::Font,
-    db: &mut Arc<fontdb::Database>,
+    db: &fontdb::Database,
     fallback: &str,
 ) -> Option<fontdb::ID> {
     let mut families: Vec<fontdb::Family> = font
@@ -214,47 +242,57 @@ fn has_char(db: &fontdb::Database, id: fontdb::ID, c: char) -> bool {
     }) == Some(true)
 }
 
-fn decode_full(path: &Path) -> Result<Pixels, DecodeError> {
-    let reader = ImageReader::open(path)
+fn open(path: &Path) -> Result<impl ImageDecoder, DecodeError> {
+    let decoder = ImageReader::open(path)
         .map_err(io_error)?
         .with_guessed_format()
-        .map_err(io_error)?;
-    let mut decoder = reader.into_decoder().map_err(failed)?;
+        .map_err(io_error)?
+        .into_decoder()
+        .map_err(failed)?;
+    let (w, h) = decoder.dimensions();
+    if w as u64 * h as u64 > MAX_PIXELS {
+        return Err(DecodeError::Failed(format!("圖片太大：{w} × {h}，上限 10 億像素")));
+    }
+    Ok(decoder)
+}
+
+fn decode_full(path: &Path) -> Result<Source, DecodeError> {
+    let mut decoder = open(path)?;
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let (w, h) = decoder.dimensions();
     // Decode straight into the buffer Slint will use when no conversion is needed,
     // so a 48MP photo doesn't briefly exist twice.
-    if orientation == Orientation::NoTransforms {
-        match decoder.color_type() {
-            ColorType::Rgb8 => {
-                let mut buf = SharedPixelBuffer::<Rgb8Pixel>::new(w, h);
-                decoder.read_image(buf.make_mut_bytes()).map_err(failed)?;
-                return Ok(Pixels::Rgb(buf));
-            }
-            ColorType::Rgba8 => {
-                let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
-                decoder.read_image(buf.make_mut_bytes()).map_err(failed)?;
-                return Ok(Pixels::Rgba(buf));
-            }
-            _ => {}
+    let pixels = match decoder.color_type() {
+        ColorType::Rgb8 if orientation == Orientation::NoTransforms => {
+            let mut buf = SharedPixelBuffer::<Rgb8Pixel>::new(w, h);
+            decoder.read_image(buf.make_mut_bytes()).map_err(failed)?;
+            Pixels::Rgb(buf)
         }
-    }
-    let mut image = DynamicImage::from_decoder(decoder).map_err(failed)?;
-    image.apply_orientation(orientation);
+        ColorType::Rgba8 if orientation == Orientation::NoTransforms => {
+            let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
+            decoder.read_image(buf.make_mut_bytes()).map_err(failed)?;
+            Pixels::Rgba(buf)
+        }
+        _ => {
+            let mut image = DynamicImage::from_decoder(decoder).map_err(failed)?;
+            image.apply_orientation(orientation);
+            to_pixels(image)
+        }
+    };
+    let full = Size {
+        w: pixels.width() as f64,
+        h: pixels.height() as f64,
+    };
+    Ok(Source { pixels, full, vector: None })
+}
+
+fn to_pixels(image: DynamicImage) -> Pixels {
     let (w, h) = (image.width(), image.height());
-    Ok(if image.color().has_alpha() {
-        Pixels::Rgba(SharedPixelBuffer::clone_from_slice(
-            image.into_rgba8().as_raw(),
-            w,
-            h,
-        ))
+    if image.color().has_alpha() {
+        Pixels::Rgba(SharedPixelBuffer::clone_from_slice(image.into_rgba8().as_raw(), w, h))
     } else {
-        Pixels::Rgb(SharedPixelBuffer::clone_from_slice(
-            image.into_rgb8().as_raw(),
-            w,
-            h,
-        ))
-    })
+        Pixels::Rgb(SharedPixelBuffer::clone_from_slice(image.into_rgb8().as_raw(), w, h))
+    }
 }
 
 fn io_error(e: std::io::Error) -> DecodeError {
@@ -305,6 +343,70 @@ mod tests {
         assert_eq!((source.pixels.width(), source.pixels.height()), (400, 300));
         assert_eq!(source.full, Size { w: 4000.0, h: 3000.0 });
         assert!(!source.is_full_resolution());
+    }
+
+    /// Phones store upright photos on their side and say so in EXIF.
+    #[test]
+    fn photos_taken_upright_are_shown_upright() {
+        // Stored 800x400 with a red left half; turned clockwise, red is on top.
+        let stored = RgbImage::from_fn(800, 400, |x, _| {
+            if x < 400 { Rgb([255, 0, 0]) } else { Rgb([0, 0, 255]) }
+        });
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        stored.write_to(&mut jpeg, image::ImageFormat::Jpeg).unwrap();
+        let mut bytes = jpeg.into_inner();
+        let orientation_6 = b"\xff\xe1\0\x22Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+        bytes.splice(2..2, orientation_6.iter().copied());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("phone.jpg");
+        std::fs::write(&path, bytes).unwrap();
+        for (target, size) in [(FIT, (150, 300)), (Target::Full, (400, 800))] {
+            let source = decode(&path, target).unwrap();
+            assert_eq!(source.full, Size { w: 400.0, h: 800.0 });
+            assert_eq!((source.pixels.width(), source.pixels.height()), size);
+            let Pixels::Rgb(pixels) = source.pixels else { unreachable!() };
+            let (first, last) = (pixels.as_slice()[0], *pixels.as_slice().last().unwrap());
+            assert!(first.r > 200 && last.b > 200, "{first:?} {last:?}");
+        }
+    }
+
+    #[test]
+    fn colour_hidden_under_transparency_stays_hidden_when_shrunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stripes.png");
+        RgbaImage::from_fn(1600, 1200, |x, _| {
+            if x % 2 == 0 { Rgba([100, 100, 100, 255]) } else { Rgba([255, 0, 0, 0]) }
+        })
+        .save(&path)
+        .unwrap();
+        let Pixels::Rgba(pixels) = decode(&path, FIT).unwrap().pixels else { unreachable!() };
+        let p = pixels.as_slice()[200];
+        assert!((90..=110).contains(&p.r) && (120..=136).contains(&p.a), "{p:?}");
+    }
+
+    #[test]
+    fn a_header_claiming_billions_of_pixels_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("damaged.gif");
+        std::fs::write(&path, b"GIF89a\xff\xff\xff\xff\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x02L\x01\0;").unwrap();
+        let Err(DecodeError::Failed(reason)) = decode(&path, FIT) else { panic!("opened") };
+        assert!(reason.contains("65535 × 65535"), "{reason}");
+    }
+
+    /// fb20261224a: an SVG with thousands of nested groups closed the app without a message.
+    #[test]
+    fn fb20261224a_deeply_nested_svg_does_not_crash() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested.svg");
+        let (open, close) = ("<g>".repeat(20_000), "</g>".repeat(20_000));
+        let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9">{open}{close}</svg>"#);
+        std::fs::write(&path, svg).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let decoder = crate::worker::spawn("decode", move |path: PathBuf| {
+            tx.send(decode(&path, FIT).map(|_| ())).unwrap();
+        });
+        decoder.send(path).unwrap();
+        assert!(matches!(rx.recv().unwrap(), Err(DecodeError::Failed(_))));
     }
 
     #[test]
@@ -391,7 +493,7 @@ mod tests {
 
     /// Each glyph's text and whether it was drawn with `family`.
     fn glyphs_in_family(svg: &str, family: &'static str) -> Vec<(String, bool)> {
-        let tree = usvg::Tree::from_str(svg, &svg_options_with(family)).unwrap();
+        let tree = usvg::Tree::from_str(svg, &svg_options(family)).unwrap();
         let db = tree.fontdb();
         let mut glyphs = Vec::new();
         for node in tree.root().children() {

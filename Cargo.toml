@@ -5,7 +5,7 @@ edition = "2024"
 license = "GPL-3.0-only"
 
 [dependencies]
-fast_image_resize = "6.1"
+fast_image_resize = { version = "6.1", features = ["image"] }
 image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
 resvg = "0.48"
 # Software renderer only: GPU renderers keep several copies of every image (see docs/spike.md).

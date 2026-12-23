@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -25,8 +26,15 @@ impl Folder {
     pub fn open(path: &Path) -> io::Result<Self> {
         let dir = path.parent().unwrap_or(Path::new("."));
         let mut files: Vec<PathBuf> = std::fs::read_dir(dir)?
-            .filter_map(|entry| entry.ok().map(|e| e.path()))
-            .filter(|p| p.is_file() && is_supported(p) && !is_hidden(p))
+            .filter_map(|entry| {
+                let entry = entry.ok()?;
+                let path = entry.path();
+                let kind = entry.file_type().ok()?;
+                (is_supported(&path)
+                    && !is_hidden(&path)
+                    && (kind.is_file() || kind.is_symlink() && path.is_file()))
+                .then_some(path)
+            })
             .collect();
         if !files.iter().any(|p| p == path) {
             files.push(path.to_path_buf());
@@ -67,10 +75,8 @@ impl Folder {
     }
 }
 
-fn file_name(path: &Path) -> String {
-    path.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default()
+fn file_name(path: &Path) -> Cow<'_, str> {
+    path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()
 }
 
 fn is_hidden(path: &Path) -> bool {
@@ -79,34 +85,29 @@ fn is_hidden(path: &Path) -> bool {
 
 /// Case-insensitive comparison where digit runs compare by value, so `img2` sorts before `img10`.
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let (mut a_chars, mut b_chars) = (a.chars().peekable(), b.chars().peekable());
+    let split_digits = |s: &'_ str| s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let (mut rest_a, mut rest_b) = (a, b);
     loop {
-        match (a_chars.peek().copied(), b_chars.peek().copied()) {
+        match (rest_a.chars().next(), rest_b.chars().next()) {
             (None, None) => return a.cmp(b), // equal ignoring case: keep the order deterministic
             (None, Some(_)) => return Ordering::Less,
             (Some(_), None) => return Ordering::Greater,
             (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
-                let take_digits = |chars: &mut std::iter::Peekable<std::str::Chars>| {
-                    let mut digits = String::new();
-                    while let Some(c) = chars.next_if(char::is_ascii_digit) {
-                        digits.push(c);
-                    }
-                    digits
-                };
-                let (da, db) = (take_digits(&mut a_chars), take_digits(&mut b_chars));
+                let (da, after_a) = rest_a.split_at(split_digits(rest_a));
+                let (db, after_b) = rest_b.split_at(split_digits(rest_b));
                 let (ta, tb) = (da.trim_start_matches('0'), db.trim_start_matches('0'));
                 let ord = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb));
                 if ord != Ordering::Equal {
                     return ord;
                 }
+                (rest_a, rest_b) = (after_a, after_b);
             }
             (Some(x), Some(y)) => {
                 let ord = x.to_lowercase().cmp(y.to_lowercase());
                 if ord != Ordering::Equal {
                     return ord;
                 }
-                a_chars.next();
-                b_chars.next();
+                (rest_a, rest_b) = (&rest_a[x.len_utf8()..], &rest_b[y.len_utf8()..]);
             }
         }
     }
@@ -125,7 +126,7 @@ mod tests {
     }
 
     fn names(folder: &Folder) -> Vec<String> {
-        folder.files.iter().map(|p| file_name(p)).collect()
+        folder.files.iter().map(|p| file_name(p).into_owned()).collect()
     }
 
     #[test]
