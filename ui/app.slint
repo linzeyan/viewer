@@ -9,6 +9,7 @@ export component MainWindow inherits Window {
     in property <length> frame-width;
     in property <length> frame-height;
     in property <string> message;
+    in property <bool> empty;
     in property <bool> can-pan;
 
     callback navigate(int);
@@ -107,6 +108,32 @@ export component MainWindow inherits Window {
             horizontal-alignment: center;
             vertical-alignment: center;
             wrap: word-wrap;
+        }
+
+        if root.empty: sponsor := TouchArea {
+            x: (parent.width - self.width) / 2;
+            y: parent.height - self.height - 12px;
+            width: label.preferred-width + 32px;
+            height: 44px;
+            mouse-cursor: MouseCursor.pointer;
+            accessible-role: button;
+            accessible-label: label.text;
+            accessible-action-default => {
+                self.clicked();
+            }
+            clicked => {
+                Platform.open-url("https://linzeyan.github.io/zh-tw/support/");
+            }
+
+            label := Text {
+                width: 100%;
+                height: 100%;
+                text: "贊助開發";
+                color: sponsor.has-hover ? #e0e0e0 : #9a9a9a;
+                font-size: 13px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
         }
     }
 }

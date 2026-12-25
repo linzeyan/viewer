@@ -114,7 +114,7 @@ pub fn rasterize(vector: &Vector, region: ImageRect, w: u32, h: u32) -> Pixels {
         .expect("buffer matches its own size");
     resvg::render(&vector.tree, transform, &mut pixmap);
     // tiny-skia writes premultiplied alpha; everything else here is straight alpha.
-    for px in out.make_mut_bytes().chunks_exact_mut(4) {
+    for px in out.make_mut_bytes().as_chunks_mut::<4>().0 {
         let a = px[3] as u32;
         if a != 0 && a != 255 {
             for c in &mut px[..3] {

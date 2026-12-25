@@ -137,7 +137,7 @@ impl App {
             self.folder = None;
             self.shown = None;
             self.ui.set_window_title("Viewer".into());
-            self.show_message("用 Viewer 開啟圖檔");
+            self.show_empty();
             return;
         };
         let (index, total) = folder.position();
@@ -191,6 +191,7 @@ impl App {
                     }
                 }
                 self.ui.set_message("".into());
+                self.ui.set_empty(false);
                 if new_image || self.shows_whole_source() {
                     self.present(Quality::Fast);
                 }
@@ -217,7 +218,7 @@ impl App {
         self.window_ready = true;
         match self.pending.take() {
             Some(path) => self.open(&path),
-            None => self.show_message("用 Viewer 開啟圖檔"),
+            None => self.show_empty(),
         }
     }
 
@@ -422,6 +423,12 @@ impl App {
         self.view += 1;
         self.ui.set_frame(slint::Image::default());
         self.ui.set_message(text.into());
+        self.ui.set_empty(false);
+    }
+
+    fn show_empty(&mut self) {
+        self.show_message("用 Viewer 開啟圖檔");
+        self.ui.set_empty(true);
     }
 
     fn fit_target(&self) -> Target {
