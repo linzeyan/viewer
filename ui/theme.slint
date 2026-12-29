@@ -1,0 +1,94 @@
+// Neutral greys: a tint around a picture changes how its colours look. The two accents come
+// from the app icon, the far hills and the sun.
+export global Theme {
+    in property <string> icon-font: "Segoe Fluent Icons";
+
+    out property <brush> canvas: #1c1c1c;
+    out property <brush> strip: #111111;
+    out property <brush> panel: #202020;
+    out property <brush> line: #ffffff1a;
+    out property <brush> raised: #333333;
+    out property <brush> hover: #ffffff14;
+    out property <brush> pressed: #ffffff0a;
+    out property <brush> close: #c42b1c;
+    out property <brush> text: #f2f2f2;
+    out property <brush> text-dim: #a6a6a6;
+    out property <brush> hills: #a5b4fc;
+    out property <brush> sun: #fde68a;
+
+    out property <length> strip-height: 36px;
+}
+
+export component Tip inherits Rectangle {
+    in property <string> text;
+
+    background: #2d2d2d;
+    border-width: 1px;
+    border-color: #454545;
+    border-radius: 4px;
+
+    HorizontalLayout {
+        padding: 6px;
+        padding-left: 8px;
+        padding-right: 8px;
+
+        Text {
+            text: root.text;
+            color: Theme.text;
+            font-size: 12px;
+        }
+    }
+}
+
+// A glyph of the Windows icon font that can be clicked.
+export component IconButton inherits Rectangle {
+    in property <string> glyph;
+    in property <string> name;
+    in property <length> glyph-size: 14px;
+    in property <brush> glyph-color: touch.has-hover ? Theme.text : Theme.text-dim;
+    in property <brush> hover-background: Theme.hover;
+    in property <brush> pressed-background: Theme.pressed;
+    out property <bool> has-hover: touch.has-hover;
+    callback clicked <=> touch.clicked;
+    callback right-clicked();
+
+    background: touch.pressed ? root.pressed-background
+        : touch.has-hover ? root.hover-background : transparent;
+    accessible-role: button;
+    accessible-label: root.name;
+    accessible-action-default => {
+        touch.clicked();
+    }
+
+    Text {
+        text: root.glyph;
+        font-family: Theme.icon-font;
+        font-size: root.glyph-size;
+        color: root.glyph-color;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    // Used already: the hint would only cover what the click brought.
+    property <bool> used;
+
+    touch := TouchArea {
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down {
+                root.used = true;
+            }
+            if event.kind == PointerEventKind.up && event.button == PointerEventButton.right && self.has-hover {
+                root.right-clicked();
+            }
+        }
+        changed has-hover => {
+            root.used = false;
+        }
+    }
+
+    if root.name != "" && !root.used: Tooltip {
+        Tip {
+            text: root.name;
+        }
+    }
+}

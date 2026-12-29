@@ -1,31 +1,175 @@
-export component MainWindow inherits Window {
-    // Title bar and taskbar on Windows; macOS shows the bundle's icon instead.
-    icon: @image-url("icon.png");
-    in property <string> window-title: "Viewer";
-    // Already scaled to physical pixels by Rust; shown 1:1 (see docs/spec.md).
-    in property <image> frame;
-    in property <length> frame-x;
-    in property <length> frame-y;
-    in property <length> frame-width;
-    in property <length> frame-height;
-    in property <string> message;
-    in property <bool> empty;
-    in property <bool> can-pan;
+import { Palette } from "std-widgets.slint";
+import { SettingsPanel, Setting, UpdateView } from "settings.slint";
+import { Strip, TabView } from "strip.slint";
+import { IconButton, Theme, Tip } from "theme.slint";
 
-    callback navigate(int);
-    callback resized();
-    // Positions are logical pixels relative to the window.
+export { Setting, TabView, Theme, UpdateView }
+
+// One picture. Its area is in logical pixels of the window; the frame is already scaled to
+// physical pixels by Rust and shown 1:1 (see docs/spec.md).
+export struct PaneView {
+    x: length,
+    y: length,
+    width: length,
+    height: length,
+    frame: image,
+    // Relative to the area.
+    frame-x: length,
+    frame-y: length,
+    frame-width: length,
+    frame-height: length,
+    message: string,
+    can-pan: bool,
+}
+
+component Pane inherits Rectangle {
+    in property <PaneView> view;
+    callback pressed();
+    // Positions are logical pixels relative to the pane.
     callback zoom-by(/* wheel delta-y */ length, length, length);
     callback pan-by(length, length);
     callback toggle-zoom(length, length);
     callback pinch-started();
     callback pinch(/* scale since start */ float, length, length);
 
-    title: window-title;
+    clip: true;
+
+    Image {
+        x: root.view.frame-x;
+        y: root.view.frame-y;
+        width: root.view.frame-width;
+        height: root.view.frame-height;
+        source: root.view.frame;
+        image-fit: fill;
+        image-rendering: pixelated;
+    }
+
+    ScaleRotateGestureHandler {
+        started => {
+            root.pinch-started();
+        }
+        updated => {
+            root.pinch(self.scale, self.center.x, self.center.y);
+        }
+
+        TouchArea {
+            property <length> last-x;
+            property <length> last-y;
+
+            mouse-cursor: self.pressed && root.view.can-pan ? MouseCursor.grabbing
+                : root.view.can-pan ? MouseCursor.grab : MouseCursor.default;
+
+            scroll-event(event) => {
+                root.zoom-by(event.delta-y, self.mouse-x, self.mouse-y);
+                accept
+            }
+            pointer-event(event) => {
+                if event.kind == PointerEventKind.down {
+                    self.last-x = self.mouse-x;
+                    self.last-y = self.mouse-y;
+                    root.pressed();
+                }
+            }
+            moved => {
+                if self.pressed {
+                    root.pan-by(self.mouse-x - self.last-x, self.mouse-y - self.last-y);
+                    self.last-x = self.mouse-x;
+                    self.last-y = self.mouse-y;
+                }
+            }
+            double-clicked => {
+                root.toggle-zoom(self.mouse-x, self.mouse-y);
+            }
+        }
+    }
+
+    Text {
+        x: 16px;
+        width: parent.width - 32px;
+        height: 100%;
+        visible: root.view.message != "";
+        text: root.view.message;
+        color: Theme.text-dim;
+        font-size: 15px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
+}
+
+export component MainWindow inherits Window {
+    // Title bar and taskbar on Windows; macOS shows the bundle's icon instead.
+    icon: @image-url("icon.png");
+    in property <string> window-title: "Viewer";
+    in property <bool> frameless;
+    in property <[PaneView]> panes;
+    in property <int> focused-pane;
+    in property <bool> linked;
+
+    in property <[TabView]> tabs;
+    in property <int> active-tab;
+
+    in-out property <bool> settings-open;
+    in property <bool> tabs-setting;
+    in property <bool> title-bar-setting;
+    in property <bool> check-setting;
+    in property <bool> install-setting;
+    in property <int> period-setting;
+    in property <UpdateView> update;
+    in property <bool> news;
+    in property <string> settings-error;
+
+    callback navigate(int);
+    callback resized();
+    callback press-pane(int);
+    callback zoom-by(int, length, length, length);
+    callback pan-by(int, length, length);
+    callback toggle-zoom(int, length, length);
+    callback pinch-started(int);
+    callback pinch(int, float, length, length);
+    callback toggle-linked();
+
+    callback select-tab(int);
+    callback step-tab(int);
+    callback close-tab(int);
+    callback join-tab(int);
+    callback leave-tab(int);
+    callback separate-tab(int);
+    callback detach-tab(int);
+    callback close-window();
+
+    callback settings-opened();
+    callback set(Setting, bool);
+    callback set-period(int);
+    callback check-now();
+    callback update-now();
+    callback skip-update();
+    callback restart();
+    callback go-back();
+
+    function show-settings(open: bool) {
+        root.settings-open = open;
+        if open {
+            root.settings-opened();
+        } else {
+            keys.focus();
+        }
+    }
+
+    title: root.window-title;
     preferred-width: 1200px;
     preferred-height: 800px;
-    background: #1c1c1c;
+    min-width: 420px;
+    min-height: 300px;
+    background: Theme.canvas;
+    default-font-family: "Segoe UI";
     forward-focus: keys;
+    no-frame: root.frameless;
+    resize-border-width: root.frameless && !root.maximized ? 5px : 0px;
+
+    init => {
+        Palette.color-scheme = ColorScheme.dark;
+    }
 
     changed width => {
         root.resized();
@@ -39,6 +183,37 @@ export component MainWindow inherits Window {
         height: 100%;
 
         key-pressed(event) => {
+            if event.modifiers.control {
+                if event.text == Key.Tab {
+                    root.step-tab(event.modifiers.shift ? -1 : 1);
+                    return accept;
+                }
+                if event.text == Key.Backtab {
+                    root.step-tab(-1);
+                    return accept;
+                }
+                if event.text.to-lowercase() == "w" {
+                    root.close-tab(root.active-tab);
+                    return accept;
+                }
+                if event.text == "," {
+                    root.show-settings(!root.settings-open);
+                    return accept;
+                }
+                if event.text == "9" {
+                    root.select-tab(root.tabs.length - 1);
+                    return accept;
+                }
+                if event.text.is-float() && event.text.to-float() >= 1 && event.text.to-float() <= 8 {
+                    root.select-tab(event.text.to-float() - 1);
+                    return accept;
+                }
+                return reject;
+            }
+            if event.text == Key.Escape && root.settings-open {
+                root.show-settings(false);
+                return accept;
+            }
             if event.text == Key.LeftArrow || event.text == Key.UpArrow {
                 root.navigate(-1);
                 return accept;
@@ -50,89 +225,159 @@ export component MainWindow inherits Window {
             reject
         }
 
-        Image {
-            x: root.frame-x;
-            y: root.frame-y;
-            width: root.frame-width;
-            height: root.frame-height;
-            source: root.frame;
-            image-fit: fill;
-            image-rendering: pixelated;
-        }
-
-        ScaleRotateGestureHandler {
-            started => {
-                root.pinch-started();
-            }
-            updated => {
-                root.pinch(self.scale, self.center.x, self.center.y);
-            }
-
-            TouchArea {
-                property <length> last-x;
-                property <length> last-y;
-
-                mouse-cursor: self.pressed && root.can-pan ? MouseCursor.grabbing
-                    : root.can-pan ? MouseCursor.grab : MouseCursor.default;
-
-                scroll-event(event) => {
-                    root.zoom-by(event.delta-y, self.mouse-x, self.mouse-y);
-                    accept
-                }
-                pointer-event(event) => {
-                    if event.kind == PointerEventKind.down {
-                        self.last-x = self.mouse-x;
-                        self.last-y = self.mouse-y;
-                    }
-                }
-                moved => {
-                    if self.pressed {
-                        root.pan-by(self.mouse-x - self.last-x, self.mouse-y - self.last-y);
-                        self.last-x = self.mouse-x;
-                        self.last-y = self.mouse-y;
-                    }
-                }
-                double-clicked => {
-                    root.toggle-zoom(self.mouse-x, self.mouse-y);
-                }
-            }
-        }
-
-        Text {
+        Strip {
+            y: 0px;
             width: 100%;
-            height: 100%;
-            visible: root.message != "";
-            text: root.message;
-            color: #9a9a9a;
-            font-size: 15px;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-            wrap: word-wrap;
+            tabs: root.tabs;
+            active: root.active-tab;
+            frameless: root.frameless;
+            maximized: root.maximized;
+            settings-open: root.settings-open;
+            news: root.news;
+            select(i) => {
+                root.select-tab(i);
+                keys.focus();
+            }
+            close(i) => {
+                root.close-tab(i);
+            }
+            join(i) => {
+                root.join-tab(i);
+            }
+            leave(i) => {
+                root.leave-tab(i);
+            }
+            separate(i) => {
+                root.separate-tab(i);
+            }
+            detach(i) => {
+                root.detach-tab(i);
+            }
+            toggle-settings => {
+                root.show-settings(!root.settings-open);
+            }
+            minimize => {
+                root.minimized = true;
+            }
+            toggle-maximized => {
+                root.maximized = !root.maximized;
+            }
+            close-window => {
+                root.close-window();
+            }
         }
 
-        if root.empty: sponsor := TouchArea {
-            x: (parent.width - self.width) / 2;
-            y: parent.height - self.height - 12px;
-            width: label.preferred-width + 32px;
-            height: 44px;
-            mouse-cursor: MouseCursor.pointer;
-            accessible-role: button;
-            accessible-label: label.text;
-            accessible-action-default => {
-                self.clicked();
-            }
-            clicked => {
-                Platform.open-url("https://linzeyan.github.io/zh-tw/support/");
-            }
+        content := Rectangle {
+            y: Theme.strip-height;
+            height: parent.height - Theme.strip-height;
 
-            label := Text {
-                width: 100%;
-                height: 100%;
-                text: "贊助開發";
-                color: sponsor.has-hover ? #e0e0e0 : #9a9a9a;
-                font-size: 13px;
+            if root.panes.length == 0: Text {
+                text: "用 Viewer 開啟圖檔";
+                color: Theme.text-dim;
+                font-size: 15px;
                 horizontal-alignment: center;
                 vertical-alignment: center;
+            }
+
+            for view[i] in root.panes: Rectangle {
+                x: view.x;
+                y: view.y - Theme.strip-height;
+                width: view.width;
+                height: view.height;
+
+                if root.panes.length > 1: Rectangle {
+                    x: -2px;
+                    y: -2px;
+                    width: parent.width + 4px;
+                    height: parent.height + 4px;
+                    border-width: 2px;
+                    border-color: i == root.focused-pane ? Theme.hills : #333333;
+                }
+
+                Pane {
+                    view: view;
+                    pressed => {
+                        root.press-pane(i);
+                        keys.focus();
+                    }
+                    zoom-by(delta, x, y) => {
+                        root.zoom-by(i, delta, x, y);
+                    }
+                    pan-by(dx, dy) => {
+                        root.pan-by(i, dx, dy);
+                    }
+                    toggle-zoom(x, y) => {
+                        root.toggle-zoom(i, x, y);
+                    }
+                    pinch-started => {
+                        root.pinch-started(i);
+                    }
+                    pinch(scale, x, y) => {
+                        root.pinch(i, scale, x, y);
+                    }
+                }
+            }
+
+            // Between the pictures: at the lower end of the line when there are two, where four meet.
+            if root.panes.length > 1: Rectangle {
+                x: (parent.width - self.width) / 2;
+                y: root.panes.length == 2 ? parent.height - self.height - 16px : (parent.height - self.height) / 2;
+                width: 32px;
+                height: 32px;
+                border-radius: 16px;
+                background: root.linked ? Theme.hills : #2b2b2b;
+                border-width: root.linked ? 0px : 1px;
+                border-color: #5a5a5a;
+
+                IconButton {
+                    border-radius: 16px;
+                    glyph: "\u{e71b}";
+                    glyph-size: 15px;
+                    glyph-color: root.linked ? #1c1c1c : Theme.text-dim;
+                    hover-background: root.linked ? #00000018 : Theme.hover;
+                    pressed-background: root.linked ? #00000030 : Theme.pressed;
+                    name: root.linked ? "縮放和移動：一起（按一下改成各自）" : "縮放和移動：各自（按一下改成一起）";
+                    clicked => {
+                        root.toggle-linked();
+                        keys.focus();
+                    }
+                }
+            }
+
+            if root.settings-open: SettingsPanel {
+                x: parent.width - self.width;
+                height: 100%;
+                tabs: root.tabs-setting;
+                title-bar: root.title-bar-setting;
+                check: root.check-setting;
+                install: root.install-setting;
+                period: root.period-setting;
+                update: root.update;
+                error: root.settings-error;
+                close => {
+                    root.show-settings(false);
+                }
+                set(what, on) => {
+                    root.set(what, on);
+                }
+                set-period(period) => {
+                    root.set-period(period);
+                }
+                check-now => {
+                    root.check-now();
+                }
+                update-now => {
+                    root.update-now();
+                }
+                skip => {
+                    root.skip-update();
+                }
+                restart => {
+                    root.restart();
+                }
+                go-back => {
+                    root.go-back();
+                }
             }
         }
     }

@@ -31,7 +31,9 @@ pub enum DecodeError {
 }
 
 pub struct Request {
-    pub generation: u64,
+    /// Which picture of the window it is for, and the number to give back with the result.
+    pub slot: usize,
+    pub load: u64,
     pub path: PathBuf,
     pub target: Target,
 }
@@ -402,9 +404,13 @@ mod tests {
         let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9">{open}{close}</svg>"#);
         std::fs::write(&path, svg).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
-        let decoder = crate::worker::spawn("decode", move |path: PathBuf| {
-            tx.send(decode(&path, FIT).map(|_| ())).unwrap();
-        });
+        let decoder = crate::worker::spawn(
+            "decode",
+            |_| 0,
+            move |path: PathBuf| {
+                tx.send(decode(&path, FIT).map(|_| ())).unwrap();
+            },
+        );
         decoder.send(path).unwrap();
         assert!(matches!(rx.recv().unwrap(), Err(DecodeError::Failed(_))));
     }

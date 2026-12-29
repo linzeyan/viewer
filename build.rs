@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 
 fn main() {
-    slint_build::compile("ui/app.slint").expect("Slint build failed");
+    let config = slint_build::CompilerConfiguration::new().with_style("fluent-dark".into());
+    slint_build::compile_with_config("ui/app.slint", config).expect("Slint build failed");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         windows_resources();
     }

@@ -1,0 +1,340 @@
+import { IconButton, Theme, Tip } from "theme.slint";
+
+export struct TabView {
+    // The end of the name stays readable when the start doesn't fit.
+    head: string,
+    tail: string,
+    path: string,
+    // "3/42", only on the active tab.
+    counter: string,
+    active: bool,
+    on-screen: bool,
+    // Side by side with the tab on its left, or on its right.
+    joined-left: bool,
+    joined-right: bool,
+    can-leave: bool,
+    // Empty: can't be put next to anything.
+    join-title: string,
+}
+
+component TabButton inherits Rectangle {
+    in property <TabView> tab;
+    in property <bool> only;
+    callback select();
+    callback close();
+    callback join();
+    callback leave();
+    callback separate();
+    callback detach();
+    callback scrolled(length);
+
+    // Clicked: the hint would only cover the menu.
+    property <bool> used;
+
+    // Tabs shown side by side are one block; the others stand apart.
+    body := Rectangle {
+        x: root.tab.joined-left ? 0px : 2px;
+        y: 4px;
+        width: parent.width - self.x - (root.tab.joined-right ? 0px : 2px);
+        height: parent.height - 8px;
+        border-top-left-radius: root.tab.joined-left ? 0px : 6px;
+        border-bottom-left-radius: root.tab.joined-left ? 0px : 6px;
+        border-top-right-radius: root.tab.joined-right ? 0px : 6px;
+        border-bottom-right-radius: root.tab.joined-right ? 0px : 6px;
+        background: root.tab.on-screen ? Theme.raised
+            : touch.has-hover || close-button.has-hover ? Theme.hover
+            : root.tab.joined-left || root.tab.joined-right ? #1d1d1d : transparent;
+        clip: true;
+
+        if root.tab.joined-left: Rectangle {
+            x: 0px;
+            width: 1px;
+            height: 14px;
+            background: #ffffff33;
+        }
+
+        // Which of the pictures side by side the arrow keys change.
+        if root.tab.active && (root.tab.joined-left || root.tab.joined-right): Rectangle {
+            y: parent.height - self.height;
+            height: 2px;
+            background: Theme.hills;
+        }
+    }
+
+    menu := ContextMenuArea {
+        Menu {
+            if root.tab.join-title != "": MenuItem {
+                title: root.tab.join-title;
+                activated => {
+                    root.join();
+                }
+            }
+            if root.tab.can-leave: MenuItem {
+                title: "移出並排";
+                activated => {
+                    root.leave();
+                }
+            }
+            if root.tab.joined-left || root.tab.joined-right: MenuItem {
+                title: root.tab.can-leave ? "全部取消並排" : "取消並排";
+                activated => {
+                    root.separate();
+                }
+            }
+            MenuSeparator { }
+            if !root.only: MenuItem {
+                title: "移到新視窗";
+                activated => {
+                    root.detach();
+                }
+            }
+            MenuItem {
+                title: "關閉分頁";
+                activated => {
+                    root.close();
+                }
+            }
+        }
+
+        touch := TouchArea {
+            changed has-hover => {
+                root.used = false;
+            }
+            pointer-event(event) => {
+                if event.kind == PointerEventKind.down {
+                    root.used = true;
+                }
+                if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                    root.select();
+                }
+                if event.kind == PointerEventKind.up && event.button == PointerEventButton.right && self.has-hover {
+                    menu.show({ x: self.mouse-x, y: self.mouse-y });
+                }
+                if event.kind == PointerEventKind.up && event.button == PointerEventButton.middle && self.has-hover {
+                    root.close();
+                }
+            }
+            scroll-event(event) => {
+                root.scrolled(event.delta-x != 0 ? event.delta-x : event.delta-y);
+                accept
+            }
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 6px;
+
+        if root.tab.head != "": Text {
+            text: root.tab.head;
+            color: root.tab.active ? Theme.text : root.tab.on-screen ? #d0d0d0 : Theme.text-dim;
+            font-size: 12px;
+            overflow: elide;
+            vertical-alignment: center;
+            min-width: 0px;
+            horizontal-stretch: 0;
+        }
+        Text {
+            text: root.tab.tail;
+            color: root.tab.active ? Theme.text : root.tab.on-screen ? #d0d0d0 : Theme.text-dim;
+            font-size: 12px;
+            vertical-alignment: center;
+            horizontal-stretch: 0;
+        }
+        Rectangle {
+            horizontal-stretch: 1;
+            min-width: 8px;
+        }
+        if root.tab.counter != "": Text {
+            text: root.tab.counter;
+            color: Theme.text-dim;
+            font-size: 11px;
+            vertical-alignment: center;
+            horizontal-stretch: 0;
+        }
+        Rectangle {
+            width: 28px;
+        }
+    }
+
+    if !root.used: Tooltip {
+        Tip {
+            text: root.tab.path;
+        }
+    }
+
+    close-button := IconButton {
+        x: parent.width - self.width - 6px;
+        width: 24px;
+        height: 24px;
+        border-radius: 4px;
+        glyph: "\u{e8bb}";
+        glyph-size: 9px;
+        visible: root.tab.on-screen || touch.has-hover || self.has-hover;
+        clicked => {
+            root.close();
+        }
+        right-clicked => {
+            menu.show({ x: self.x + self.width / 2, y: self.y + self.height / 2 });
+        }
+    }
+}
+
+export component Strip inherits Rectangle {
+    in property <[TabView]> tabs;
+    in property <int> active;
+    // The system draws no title bar: this strip moves the window and has its buttons.
+    in property <bool> frameless;
+    in property <bool> maximized;
+    in property <bool> settings-open;
+    in property <bool> news;
+    callback select(int);
+    callback close(int);
+    callback join(int);
+    callback leave(int);
+    callback separate(int);
+    callback detach(int);
+    callback toggle-settings();
+    callback minimize();
+    callback toggle-maximized();
+    callback close-window();
+
+    property <length> buttons-width: 36px + (root.frameless ? 3 * 46px : 0px);
+    // Something to hold the window by, however many tabs there are.
+    property <length> space: max(0px, root.width - self.buttons-width - 48px);
+    property <length> tab-width: clamp(self.space / max(1, root.tabs.length), 148px, 232px);
+    property <length> max-scroll: max(0px, root.tabs.length * self.tab-width - self.space);
+    property <length> scroll;
+    property <length> offset: clamp(self.scroll, 0px, self.max-scroll);
+
+    function reveal() {
+        root.scroll = clamp(root.offset, (root.active + 1) * root.tab-width - root.space, root.active * root.tab-width);
+    }
+
+    height: Theme.strip-height;
+    background: Theme.strip;
+
+    changed active => {
+        root.reveal();
+    }
+    changed space => {
+        root.reveal();
+    }
+    changed max-scroll => {
+        root.reveal();
+    }
+
+    WindowMoveArea {
+        enabled: root.frameless;
+
+        TouchArea {
+            double-clicked => {
+                if root.frameless {
+                    root.toggle-maximized();
+                }
+            }
+        }
+    }
+
+    Rectangle {
+        x: 2px;
+        width: min(root.space, root.tabs.length * root.tab-width);
+        clip: true;
+
+        for tab[i] in root.tabs: TabButton {
+            x: i * root.tab-width - root.offset;
+            width: root.tab-width;
+            tab: tab;
+            only: root.tabs.length == 1;
+            select => {
+                root.select(i);
+            }
+            close => {
+                root.close(i);
+            }
+            join => {
+                root.join(i);
+            }
+            leave => {
+                root.leave(i);
+            }
+            separate => {
+                root.separate(i);
+            }
+            detach => {
+                root.detach(i);
+            }
+            scrolled(delta) => {
+                root.scroll = clamp(root.offset - 2 * delta, 0px, root.max-scroll);
+            }
+        }
+
+        // There is more on this side.
+        if root.offset > 1px: Rectangle {
+            x: 0px;
+            width: 24px;
+            background: @linear-gradient(90deg, #111111 0%, #11111100 100%);
+        }
+        if root.offset < root.max-scroll - 1px: Rectangle {
+            x: parent.width - self.width;
+            width: 24px;
+            background: @linear-gradient(90deg, #11111100 0%, #111111 100%);
+        }
+    }
+
+    HorizontalLayout {
+        x: parent.width - self.width;
+        width: root.buttons-width;
+
+        Rectangle {
+            width: 36px;
+
+            IconButton {
+                glyph: "\u{e713}";
+                name: root.news ? "設定（有新版）" : "設定";
+                glyph-color: root.settings-open || self.has-hover ? Theme.text : Theme.text-dim;
+                background: root.settings-open ? Theme.raised : self.has-hover ? Theme.hover : transparent;
+                clicked => {
+                    root.toggle-settings();
+                }
+            }
+
+            if root.news: Rectangle {
+                x: 22px;
+                y: 8px;
+                width: 7px;
+                height: 7px;
+                border-radius: 3.5px;
+                background: Theme.sun;
+            }
+        }
+
+        if root.frameless: IconButton {
+            width: 46px;
+            glyph: "\u{e921}";
+            glyph-size: 10px;
+            clicked => {
+                root.minimize();
+            }
+        }
+        if root.frameless: IconButton {
+            width: 46px;
+            glyph: root.maximized ? "\u{e923}" : "\u{e922}";
+            glyph-size: 10px;
+            clicked => {
+                root.toggle-maximized();
+            }
+        }
+        if root.frameless: IconButton {
+            width: 46px;
+            glyph: "\u{e8bb}";
+            glyph-size: 10px;
+            glyph-color: self.has-hover ? white : Theme.text-dim;
+            hover-background: Theme.close;
+            pressed-background: #b22a1b;
+            clicked => {
+                root.close-window();
+            }
+        }
+    }
+}

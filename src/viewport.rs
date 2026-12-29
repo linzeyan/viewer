@@ -118,6 +118,34 @@ impl Viewport {
         }
     }
 
+    /// Shows the same part of this image as `other` shows of its own, at the same size: what lies
+    /// next to each other can be compared, also when one of them is a smaller copy.
+    pub fn follow(&mut self, other: &Viewport) {
+        if other.fitted {
+            self.reset_fit();
+            return;
+        }
+        let zoom = other.zoom * other.image.w / self.image.w;
+        self.zoom_to(zoom, (self.window.w / 2.0, self.window.h / 2.0));
+        if !self.fitted {
+            self.center = (
+                other.center.0 / other.image.w * self.image.w,
+                other.center.1 / other.image.h * self.image.h,
+            );
+            self.clamp();
+        }
+    }
+
+    /// The view to go on with after the image was put away and decoded again. If the file is
+    /// another picture now, that one is shown whole.
+    pub fn reopened(mut self, image: Size, window: Size) -> Self {
+        if self.image != image {
+            return Self::fit(image, window);
+        }
+        self.set_window(window);
+        self
+    }
+
     /// Keeps the image centered on axes where it fits, and its edges at or beyond the window
     /// edges where it doesn't, so panning never reveals empty space next to a large image.
     fn clamp(&mut self) {
@@ -274,5 +302,79 @@ mod tests {
         v.set_window(Size { w: 800.0, h: 600.0 });
         let (_, screen) = v.visible().unwrap();
         assert_eq!(screen, ScreenRect { x: 0, y: 0, w: 800, h: 600 });
+    }
+
+    #[test]
+    fn a_smaller_copy_follows_to_the_same_part_at_the_same_size() {
+        let mut large = Viewport::fit(
+            Size {
+                w: 8000.0,
+                h: 6000.0,
+            },
+            WINDOW,
+        );
+        large.zoom_to(1.0, (100.0, 900.0));
+        let mut copy = Viewport::fit(
+            Size {
+                w: 2000.0,
+                h: 1500.0,
+            },
+            WINDOW,
+        );
+        copy.follow(&large);
+        assert_eq!(copy.zoom(), 4.0);
+        let part = |v: &Viewport| {
+            let (r, _) = v.visible().unwrap();
+            [
+                r.x / v.image.w,
+                r.y / v.image.h,
+                r.w / v.image.w,
+                r.h / v.image.h,
+            ]
+        };
+        for (a, b) in part(&large).into_iter().zip(part(&copy)) {
+            assert!((a - b).abs() < 1e-3, "{a} {b}");
+        }
+        large.toggle_actual_size((0.0, 0.0));
+        copy.follow(&large);
+        assert!(copy.is_fitted());
+    }
+
+    #[test]
+    fn an_image_that_cannot_get_that_small_is_shown_whole() {
+        let mut wide = Viewport::fit(
+            Size {
+                w: 40000.0,
+                h: 400.0,
+            },
+            WINDOW,
+        );
+        wide.zoom_to(0.06, (0.0, 0.0));
+        let mut small = Viewport::fit(Size { w: 100.0, h: 100.0 }, WINDOW);
+        small.follow(&wide);
+        assert_eq!(small.zoom(), 24.0);
+        // As wide as 5% of this one, the other would be smaller than when it is fitted.
+        let mut tall = Viewport::fit(Size { w: 400.0, h: 40000.0 }, WINDOW);
+        tall.zoom_to(0.05, (0.0, 0.0));
+        assert!(!tall.is_fitted());
+        let mut other = Viewport::fit(Size { w: 2000.0, h: 1000.0 }, WINDOW);
+        other.follow(&tall);
+        assert!(other.is_fitted());
+    }
+
+    #[test]
+    fn a_reopened_image_is_where_the_user_left_it() {
+        let image = Size {
+            w: 8000.0,
+            h: 6000.0,
+        };
+        let mut v = Viewport::fit(image, WINDOW);
+        v.zoom_to(2.0, (1000.0, 500.0));
+        let center = v.center;
+        let back = v.clone().reopened(image, WINDOW);
+        assert_eq!((back.zoom(), back.center), (2.0, center));
+        // Edited in the meantime, or an SVG on a display with another scale factor.
+        let other = v.reopened(Size { w: 800.0, h: 600.0 }, WINDOW);
+        assert!(other.is_fitted());
     }
 }

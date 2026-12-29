@@ -6,29 +6,41 @@ mod alloc;
 mod anim;
 mod decode;
 mod folder;
+#[cfg(windows)]
+mod instance;
 #[cfg(target_os = "macos")]
 mod open_files;
+mod pane;
 #[cfg(windows)]
 mod register;
 mod render;
+mod settings;
 #[cfg(all(test, target_os = "macos"))]
 mod stress;
+mod tabs;
+#[cfg(test)]
+mod ui_tests;
+mod update;
 mod viewport;
 mod worker;
 
 use std::cell::RefCell;
-use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, TryRecvError};
+use std::ffi::OsStr;
+use std::path::PathBuf;
+use std::process::{Child, Command};
+use std::rc::Rc;
 use std::time::Duration;
 
-use slint::ComponentHandle;
 use slint::winit_030::winit::event::WindowEvent;
 use slint::winit_030::{EventResult, WinitWindowAccessor};
+use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
-use decode::{DecodeError, Request, Target};
-use folder::Folder;
-use render::{Pixels, Quality, Source};
-use viewport::{ImageRect, ScreenRect, Size, Viewport};
+use decode::{DecodeError, Request};
+use pane::{Pane, Redraw, Screen};
+use render::{Pixels, Source};
+use settings::{Period, Settings};
+use tabs::Tabs;
+use viewport::ScreenRect;
 
 slint::include_modules!();
 
@@ -36,50 +48,29 @@ slint::include_modules!();
 #[global_allocator]
 static ALLOCATOR: alloc::Allocator = alloc::Allocator;
 
-/// How long the view must sit still before the fast preview is redrawn smoothly.
-const REFINE_DELAY: Duration = Duration::from_millis(150);
-/// How long a window resize must settle before the image is decoded again at the new size.
-const REDECODE_DELAY: Duration = Duration::from_millis(250);
-/// Slint reports one mouse-wheel notch as 60 logical pixels; each notch zooms by 1.1×.
-const WHEEL_NOTCH: f64 = 60.0;
-
-struct Shown {
-    generation: u64,
-    source: Source,
-    viewport: Viewport,
-    full_requested: bool,
-}
-
-/// A settled view to draw smoothly on the render thread.
-struct Redraw {
-    view: u64,
-    source: Source,
-    region: ImageRect,
-    screen: ScreenRect,
-}
+/// Starts a window of its own, whatever the settings say.
+const NEW_WINDOW: &str = "--new-window";
+/// Logical pixels between pictures side by side, and the width of the line around each.
+const GAP: f64 = 4.0;
+const LINE: f64 = 2.0;
 
 struct App {
-    ui: MainWindow,
-    decoder: mpsc::Sender<Request>,
-    renderer: mpsc::Sender<Redraw>,
-    /// Bumped whenever the window shows something else; smooth redraws of older views are dropped.
-    view: u64,
-    folder: Option<Folder>,
-    /// Bumped on every navigation; decode results from older generations are dropped.
-    generation: u64,
-    direction: isize,
-    shown: Option<Shown>,
-    /// A file asked for before the window had its real size and scale factor.
-    pending: Option<PathBuf>,
+    screen: Screen,
+    tabs: Tabs<Pane>,
+    /// What the tab strip shows.
+    strip: Rc<VecModel<TabView>>,
+    /// Which pane every row of the window belongs to, and where it is.
+    placed: Vec<(u64, ScreenRect)>,
+    settings: Settings,
+    settings_file: PathBuf,
+    /// Where the version before the last update is kept.
+    data: PathBuf,
+    updates: update::Updates,
+    /// Files asked for before the window had its real size and scale factor.
+    pending: Vec<PathBuf>,
     window_ready: bool,
-    /// Zoom when the current pinch began; the gesture reports scale relative to it.
-    pinch_base: f64,
-    refine: slint::Timer,
-    redecode: slint::Timer,
-    animation: Option<mpsc::Receiver<anim::Frame>>,
-    next_frame: slint::Timer,
-    /// Minimized, or covered by other windows: animations wait.
-    hidden: bool,
+    /// There is another window, which this one shouldn't cover.
+    second: bool,
 }
 
 thread_local! {
@@ -94,121 +85,93 @@ fn with_app(f: impl FnOnce(&mut App)) {
     });
 }
 
+fn with_pane(id: u64, f: fn(&mut Pane, &mut Screen)) {
+    with_app(|app| {
+        if let Some(pane) = app.tabs.iter_mut().find(|pane| pane.id() == id) {
+            f(pane, &mut app.screen);
+        }
+    });
+}
+
 impl App {
-    fn open(&mut self, path: &Path) {
-        match Folder::open(path) {
-            Ok(folder) => {
-                self.folder = Some(folder);
-                self.direction = 1;
-                self.load_current();
-            }
-            Err(e) => self.show_message(&format!("無法開啟 {}\n{e}", path.display())),
-        }
-    }
-
-    /// A file opened from the OS while running, or at launch before the window was ready.
-    #[cfg_attr(not(target_os = "macos"), expect(dead_code))]
-    fn open_requested(&mut self, path: PathBuf) {
-        if self.window_ready {
-            self.open(&path);
-        } else {
-            self.pending = Some(path);
-        }
-    }
-
-    fn navigate(&mut self, delta: isize) {
-        if let Some(folder) = &mut self.folder
-            && folder.step(delta)
-        {
-            self.direction = delta;
-            self.load_current();
-        }
-    }
-
-    /// Starts decoding the current file. The previous image stays up until the new one
-    /// arrives, so flipping through a folder doesn't flash an empty window.
-    fn load_current(&mut self) {
-        self.generation += 1;
-        // Dropping the receiver ends the decoding thread.
-        self.animation = None;
-        self.next_frame.stop();
-        let Some(folder) = &self.folder else { return };
-        let Some(path) = folder.current() else {
-            self.folder = None;
-            self.shown = None;
-            self.ui.set_window_title("Viewer".into());
-            self.show_empty();
-            return;
+    fn new(ui: MainWindow, settings_file: PathBuf, data: PathBuf) -> Self {
+        let decoder = worker::spawn(
+            "decode",
+            |r: &Request| r.slot,
+            |request: Request| {
+                let result = decode::decode(&request.path, request.target);
+                let _ = slint::invoke_from_event_loop(move || {
+                    with_app(|app| app.on_decoded(request.load, result));
+                });
+            },
+        );
+        let renderer = worker::spawn(
+            "render",
+            |r: &Redraw| r.slot,
+            |redraw: Redraw| {
+                let (view, pixels) = redraw.draw();
+                let _ = slint::invoke_from_event_loop(move || {
+                    with_app(|app| app.on_redrawn(view, pixels));
+                });
+            },
+        );
+        let rows = Rc::new(VecModel::default());
+        let strip = Rc::new(VecModel::default());
+        ui.set_panes(ModelRc::from(rows.clone()));
+        ui.set_tabs(ModelRc::from(strip.clone()));
+        let app = Self {
+            screen: Screen {
+                ui,
+                decoder,
+                renderer,
+                rows,
+                numbers: 0,
+                hidden: false,
+            },
+            tabs: Tabs::new(),
+            strip,
+            placed: Vec::new(),
+            settings: Settings::load(&settings_file),
+            settings_file,
+            data,
+            updates: update::Updates::default(),
+            pending: Vec::new(),
+            window_ready: false,
+            second: false,
         };
-        let (index, total) = folder.position();
-        self.ui
-            .set_window_title(format!("{} — {index} / {total}", display_name(path)).into());
-        self.request(self.fit_target());
+        app.show_settings();
+        app
     }
 
-    fn request(&self, target: Target) {
-        let Some(path) = self.folder.as_ref().and_then(Folder::current) else { return };
-        let _ = self.decoder.send(Request {
-            generation: self.generation,
-            path: path.to_path_buf(),
-            target,
-        });
-    }
-
-    fn on_decoded(&mut self, generation: u64, result: Result<Source, DecodeError>) {
-        if generation != self.generation {
+    /// Opens every file in a tab, or goes to the tab that already shows it.
+    fn open(&mut self, paths: Vec<PathBuf>) {
+        if !self.window_ready {
+            self.pending.extend(paths);
             return;
         }
-        match result {
-            Ok(source) => {
-                let window = self.window_size();
-                let mut new_image = false;
-                match &mut self.shown {
-                    // A re-decode of the image on screen: keep the user's zoom and position.
-                    Some(shown) if shown.generation == generation => {
-                        if shown.source.is_full_resolution() && !source.is_full_resolution() {
-                            return;
-                        }
-                        shown.source = source;
-                    }
-                    _ => {
-                        new_image = true;
-                        if let Some(path) = self.folder.as_ref().and_then(Folder::current)
-                            && anim::may_animate(path)
-                        {
-                            self.animation = Some(anim::play(path.to_path_buf()));
-                            self.next_frame.start(slint::TimerMode::SingleShot, Duration::ZERO, || {
-                                with_app(App::show_next_frame)
-                            });
-                        }
-                        let viewport = Viewport::fit(source.full, window);
-                        self.shown = Some(Shown {
-                            generation,
-                            source,
-                            viewport,
-                            full_requested: false,
-                        });
+        for path in paths {
+            let open = self.tabs.iter().position(|pane| pane.path() == path);
+            match open {
+                Some(index) => {
+                    self.tabs.select(index);
+                    if let Some(pane) = self.tabs.get_mut(index)
+                        && pane.is_on_screen()
+                    {
+                        pane.open(&mut self.screen);
                     }
                 }
-                self.ui.set_message("".into());
-                self.ui.set_empty(false);
-                if new_image || self.shows_whole_source() {
-                    self.present(Quality::Fast);
+                None => {
+                    let pane = Pane::new(path, &mut self.screen);
+                    self.tabs.push(pane);
                 }
-                self.refine();
-            }
-            Err(DecodeError::NotFound) => {
-                if let Some(folder) = &mut self.folder {
-                    folder.remove_current(self.direction);
-                }
-                self.load_current();
-            }
-            Err(DecodeError::Failed(reason)) => {
-                self.shown = None;
-                let name = self.folder.as_ref().and_then(Folder::current).map(display_name);
-                self.show_message(&format!("無法開啟 {}\n{reason}", name.unwrap_or_default()));
             }
         }
+        self.layout();
+    }
+
+    #[cfg(target_os = "macos")]
+    fn open_requested(&mut self, path: PathBuf) {
+        self.open(vec![path]);
     }
 
     /// Until the native window exists Slint reports a placeholder size (10×15 at scale 1),
@@ -216,16 +179,15 @@ impl App {
     fn on_window_ready(&mut self) {
         self.fit_window_to_screen();
         self.window_ready = true;
-        match self.pending.take() {
-            Some(path) => self.open(&path),
-            None => self.show_empty(),
-        }
+        let pending = std::mem::take(&mut self.pending);
+        self.open(pending);
+        self.start_updates();
     }
 
     /// The default 1200×800 is larger than common screens at high scaling (1920×1080 at 150%
     /// is 1280×720 logical): shrink to 85% of the monitor and center there.
     fn fit_window_to_screen(&self) {
-        let window = self.ui.window();
+        let window = self.screen.ui.window();
         let Some(monitor) = window.with_winit_window(|w| w.current_monitor()).flatten() else {
             return;
         };
@@ -241,221 +203,385 @@ impl App {
             (size.height as f64 * shrink) as u32,
         );
         window.set_size(new);
-        window.set_position(slint::PhysicalPosition::new(
+        let mut place = slint::PhysicalPosition::new(
             origin.x + (screen.width - new.width) as i32 / 2,
             origin.y + (screen.height - new.height) as i32 / 2,
-        ));
+        );
+        if self.second {
+            let given = window.position();
+            place.x = given.x.min(origin.x + (screen.width - new.width) as i32);
+            place.y = given.y.min(place.y);
+        }
+        window.set_position(place);
     }
 
-    fn on_resized(&mut self) {
+    /// Where the pictures of the tabs on screen go, in whole physical pixels.
+    fn areas(&self, count: usize) -> Vec<ScreenRect> {
+        let scale = self.screen.scale();
+        let size = self.screen.ui.window().size();
+        let top = (Theme::get(&self.screen.ui).get_strip_height() as f64 * scale).round() as u32;
+        let space = ScreenRect {
+            x: 0,
+            y: top as i32,
+            w: size.width,
+            h: size.height.saturating_sub(top),
+        };
+        let mut areas = tabs::areas(space, count, (GAP * scale).round() as u32);
+        if count > 1 {
+            let line = (LINE * scale).round() as u32;
+            for area in &mut areas {
+                area.x += line as i32;
+                area.y += line as i32;
+                area.w = area.w.saturating_sub(2 * line);
+                area.h = area.h.saturating_sub(2 * line);
+            }
+        }
+        areas
+    }
+
+    /// Brings the window in line with the tabs: which pictures are on screen, and where.
+    fn layout(&mut self) {
         if !self.window_ready {
             return;
         }
-        let window = self.window_size();
-        let Some(shown) = &mut self.shown else { return };
-        shown.viewport.set_window(window);
-        self.preview();
-        self.redecode.start(slint::TimerMode::SingleShot, REDECODE_DELAY, || {
-            with_app(App::redecode_if_needed)
-        });
+        let visible = self.tabs.visible();
+        let areas = self.areas(visible.len());
+        for (i, pane) in self.tabs.iter_mut().enumerate() {
+            if !visible.contains(&i) {
+                pane.put_away();
+            }
+        }
+        let rows = self.screen.rows.clone();
+        while rows.row_count() > areas.len() {
+            rows.remove(rows.row_count() - 1);
+        }
+        let scale = self.screen.scale() as f32;
+        let before = std::mem::take(&mut self.placed);
+        for (slot, (index, area)) in visible.zip(areas).enumerate() {
+            let Some(pane) = self.tabs.get_mut(index) else {
+                continue;
+            };
+            let was = before.get(slot);
+            let mut row = rows.row_data(slot).unwrap_or_default();
+            if was.is_none_or(|(_, old)| *old != area) {
+                // The old picture stays until the new one is there, unless it doesn't fit there.
+                row.frame = slint::Image::default();
+                row.x = area.x as f32 / scale;
+                row.y = area.y as f32 / scale;
+                row.width = area.w as f32 / scale;
+                row.height = area.h as f32 / scale;
+            }
+            if was.is_none_or(|(id, _)| *id != pane.id()) {
+                row.message = Default::default();
+                row.can_pan = false;
+            }
+            if slot < rows.row_count() {
+                rows.set_row_data(slot, row);
+            } else {
+                rows.push(row);
+            }
+            self.placed.push((pane.id(), area));
+            pane.place(slot, area, &mut self.screen);
+        }
+        self.show_tabs();
     }
 
-    fn show_next_frame(&mut self) {
-        if self.hidden {
-            return;
-        }
-        let Some(frames) = &self.animation else { return };
-        let wait = match frames.try_recv() {
-            Ok(frame) => {
-                if let Some(shown) = &mut self.shown {
-                    let full = Size {
-                        w: frame.pixels.width() as f64,
-                        h: frame.pixels.height() as f64,
-                    };
-                    shown.source = Source {
-                        pixels: Pixels::Rgba(frame.pixels),
-                        full,
-                        vector: None,
-                    };
+    /// The strip and the title of the window.
+    fn show_tabs(&self) {
+        let ui = &self.screen.ui;
+        let (active, visible) = (self.tabs.active(), self.tabs.visible());
+        let mut title = String::from("Viewer");
+        for (i, pane) in self.tabs.iter().enumerate() {
+            let name = pane::display_name(pane.path());
+            let (head, tail) = pane::split_name(&name);
+            let group = self.tabs.group(i);
+            let mut counter = String::new();
+            if i == active {
+                title = name.clone();
+                if let Some((index, total)) = pane.position() {
+                    counter = format!("{index}/{total}");
+                    title = format!("{name} — {index} / {total}");
                 }
-                self.present(Quality::Smooth);
-                frame.delay
             }
-            // The decoder is behind; check again shortly rather than block the UI.
-            Err(TryRecvError::Empty) => Duration::from_millis(10),
-            Err(TryRecvError::Disconnected) => {
-                self.animation = None;
-                return;
+            let tab = TabView {
+                head: head.into(),
+                tail: tail.into(),
+                path: pane.path().display().to_string().into(),
+                counter: counter.into(),
+                active: i == active,
+                on_screen: visible.contains(&i),
+                joined_left: i > group.start,
+                joined_right: i + 1 < group.end,
+                can_leave: group.len() > 2,
+                join_title: self.join_target(i).map_or("", |(_, title)| title).into(),
+            };
+            if i >= self.strip.row_count() {
+                self.strip.push(tab);
+            } else if self.strip.row_data(i).as_ref() != Some(&tab) {
+                self.strip.set_row_data(i, tab);
             }
+        }
+        while self.strip.row_count() > self.tabs.len() {
+            self.strip.remove(self.strip.row_count() - 1);
+        }
+        ui.set_active_tab(active as i32);
+        ui.set_focused_pane((active - visible.start) as i32);
+        ui.set_window_title(title.into());
+    }
+
+    /// Which tab comes on screen when "side by side" is chosen on the tab at `index`, and what
+    /// that is called. On a tab that is on screen already it is the nearest one that isn't.
+    fn join_target(&self, index: usize) -> Option<(usize, &'static str)> {
+        let visible = self.tabs.visible();
+        let (target, title) = if !visible.contains(&index) {
+            (index, "和目前的圖並排")
+        } else if visible.end < self.tabs.len() {
+            (visible.end, "和右邊的分頁並排")
+        } else {
+            (visible.start.checked_sub(1)?, "和左邊的分頁並排")
         };
-        self.next_frame.start(slint::TimerMode::SingleShot, wait, || {
-            with_app(App::show_next_frame)
-        });
+        self.tabs.can_join(target).then_some((target, title))
     }
 
-    fn set_hidden(&mut self, hidden: bool) {
-        if self.hidden && !hidden {
-            self.hidden = false;
-            self.show_next_frame();
-        }
-        self.hidden = hidden;
+    fn select(&mut self, index: usize) {
+        self.tabs.select(index);
+        self.layout();
     }
 
-    fn zoom_by(&mut self, wheel_delta: f32, x: f32, y: f32) {
-        let factor = 1.1_f64.powf(wheel_delta as f64 / WHEEL_NOTCH);
-        let anchor = self.to_physical(x, y);
-        self.update_view(|v| v.zoom_to(v.zoom() * factor, anchor));
+    fn step(&mut self, delta: isize) {
+        self.tabs.step(delta);
+        self.layout();
     }
 
-    fn pan_by(&mut self, dx: f32, dy: f32) {
-        let (dx, dy) = self.to_physical(dx, dy);
-        self.update_view(|v| v.pan(dx, dy));
-    }
-
-    fn toggle_zoom(&mut self, x: f32, y: f32) {
-        let anchor = self.to_physical(x, y);
-        self.update_view(|v| v.toggle_actual_size(anchor));
-    }
-
-    fn pinch_started(&mut self) {
-        if let Some(shown) = &self.shown {
-            self.pinch_base = shown.viewport.zoom();
+    /// The window goes with its last tab.
+    fn close(&mut self, index: usize) {
+        self.tabs.remove(index);
+        if self.tabs.is_empty() {
+            self.close_window();
+        } else {
+            self.layout();
         }
     }
 
-    fn pinch(&mut self, scale: f32, x: f32, y: f32) {
-        let zoom = self.pinch_base * scale as f64;
-        let anchor = self.to_physical(x, y);
-        self.update_view(|v| v.zoom_to(zoom, anchor));
+    fn close_window(&self) {
+        let _ = self.screen.ui.hide();
     }
 
-    /// Applies a zoom or pan and draws it fast. Once the view needs more detail than the
-    /// fitted copy has, the full-resolution image is decoded in the background.
-    fn update_view(&mut self, change: impl FnOnce(&mut Viewport)) {
-        let Some(shown) = &mut self.shown else { return };
-        change(&mut shown.viewport);
-        let detail = shown.source.pixels.width() as f64 / shown.source.full.w;
-        let needs_full = !shown.source.is_full_resolution()
-            && shown.viewport.zoom() > detail * 1.001
-            && !shown.full_requested;
-        if needs_full {
-            shown.full_requested = true;
-            self.request(Target::Full);
+    fn join(&mut self, index: usize) {
+        if let Some((target, _)) = self.join_target(index) {
+            self.tabs.join(target);
+            self.layout();
         }
-        self.preview();
     }
 
-    /// After a resize the fitted copy may be too small (blurry) or too large (wasted memory).
-    fn redecode_if_needed(&mut self) {
-        let Some(shown) = &self.shown else { return };
-        if shown.source.is_full_resolution() || !shown.viewport.is_fitted() || shown.full_requested {
+    fn leave(&mut self, index: usize) {
+        self.tabs.leave(index);
+        self.layout();
+    }
+
+    fn separate(&mut self, index: usize) {
+        self.tabs.separate(index);
+        self.layout();
+    }
+
+    /// Moves a tab to a window of its own.
+    fn detach(&mut self, index: usize) {
+        let Some(pane) = self.tabs.get(index) else {
             return;
+        };
+        match new_window([pane.path()]) {
+            Ok(_) => self.close(index),
+            Err(e) => self.show_error(&format!("無法開新視窗：{e}")),
         }
-        let Some((_, screen)) = shown.viewport.visible() else { return };
-        if (screen.w, screen.h) != (shown.source.pixels.width(), shown.source.pixels.height()) {
-            self.request(self.fit_target());
+    }
+
+    fn navigate(&mut self, delta: isize) {
+        let active = self.tabs.active();
+        if let Some(pane) = self.tabs.get_mut(active) {
+            pane.navigate(delta, &mut self.screen);
+            self.show_tabs();
         }
     }
 
-    /// Draws fast now, and smoothly once the view has been still for a moment.
-    fn preview(&mut self) {
-        self.present(Quality::Fast);
-        self.refine.start(slint::TimerMode::SingleShot, REFINE_DELAY, || with_app(App::refine));
+    fn press_pane(&mut self, slot: usize) {
+        self.tabs.select(self.tabs.visible().start + slot);
+        self.show_tabs();
     }
 
-    /// The decoded copy is exactly what the window shows, so it needs no resampling.
-    fn shows_whole_source(&self) -> bool {
-        self.shown.as_ref().is_some_and(|shown| {
-            let pixels = &shown.source.pixels;
-            shown.viewport.is_fitted()
-                && shown
-                    .viewport
-                    .visible()
-                    .is_some_and(|(_, screen)| (screen.w, screen.h) == (pixels.width(), pixels.height()))
-        })
+    /// Zooms or moves a picture, and those next to it if they are linked.
+    fn change_view(&mut self, slot: usize, change: impl FnOnce(&mut Pane, &mut Screen)) {
+        let index = self.tabs.visible().start + slot;
+        if let Some(pane) = self.tabs.get_mut(index) {
+            change(pane, &mut self.screen);
+            if self.settings.linked {
+                self.link_to(index);
+            }
+        }
     }
 
-    /// Redraws the current view smoothly on the render thread: a complex SVG takes seconds.
-    fn refine(&mut self) {
-        if self.shows_whole_source() {
+    fn link_to(&mut self, leader: usize) {
+        let Some(view) = self.tabs.get(leader).and_then(Pane::viewport).cloned() else {
             return;
+        };
+        for i in self.tabs.visible().filter(|&i| i != leader) {
+            if let Some(pane) = self.tabs.get_mut(i) {
+                pane.follow(&view, &mut self.screen);
+            }
         }
-        let Some(shown) = &self.shown else { return };
-        let Some((region, screen)) = shown.viewport.visible() else { return };
-        let _ = self.renderer.send(Redraw {
-            view: self.view,
-            source: shown.source.clone(),
-            region,
-            screen,
-        });
+    }
+
+    fn toggle_linked(&mut self) {
+        let linked = !self.settings.linked;
+        self.change_settings(|s| s.linked = linked);
+        if linked {
+            self.link_to(self.tabs.active());
+        }
+    }
+
+    fn on_decoded(&mut self, load: u64, result: Result<Source, DecodeError>) {
+        let Some(index) = self.tabs.iter().position(|pane| pane.waits_for(load)) else {
+            return;
+        };
+        let Some(pane) = self.tabs.get_mut(index) else {
+            return;
+        };
+        let new_image = pane.on_decoded(result, &mut self.screen);
+        if new_image && self.settings.linked {
+            self.catch_up(index);
+        }
+        self.show_tabs();
+    }
+
+    /// A picture that comes next to others that are zoomed in shows the same part.
+    fn catch_up(&mut self, index: usize) {
+        let others = self.tabs.visible().filter(|&i| i != index);
+        let view = others
+            .filter_map(|i| self.tabs.get(i).and_then(Pane::viewport))
+            .find(|view| !view.is_fitted())
+            .cloned();
+        if let (Some(view), Some(pane)) = (view, self.tabs.get_mut(index)) {
+            pane.follow(&view, &mut self.screen);
+        }
     }
 
     fn on_redrawn(&mut self, view: u64, pixels: Pixels) {
-        if view == self.view {
-            self.ui.set_frame(pixels.to_image());
+        if let Some(pane) = self.tabs.iter_mut().find(|pane| pane.shows(view)) {
+            pane.on_redrawn(pixels, &mut self.screen);
         }
     }
 
-    /// Draws the visible part of the image at window resolution.
-    fn present(&mut self, quality: Quality) {
-        self.view += 1;
-        let Some(shown) = &self.shown else { return };
-        let Some((region, screen)) = shown.viewport.visible() else {
-            self.ui.set_frame(slint::Image::default());
-            return;
-        };
-        let source = &shown.source;
-        let pixels = if self.shows_whole_source() {
-            source.pixels.clone()
-        } else {
-            render::render(source, region, screen.w, screen.h, quality)
-        };
-        let scale = self.ui.window().scale_factor();
-        self.ui.set_can_pan(shown.viewport.can_pan());
-        self.ui.set_frame(pixels.to_image());
-        self.ui.set_frame_x(screen.x as f32 / scale);
-        self.ui.set_frame_y(screen.y as f32 / scale);
-        self.ui.set_frame_width(screen.w as f32 / scale);
-        self.ui.set_frame_height(screen.h as f32 / scale);
-    }
-
-    fn show_message(&mut self, text: &str) {
-        self.view += 1;
-        self.ui.set_frame(slint::Image::default());
-        self.ui.set_message(text.into());
-        self.ui.set_empty(false);
-    }
-
-    fn show_empty(&mut self) {
-        self.show_message("用 Viewer 開啟圖檔");
-        self.ui.set_empty(true);
-    }
-
-    fn fit_target(&self) -> Target {
-        Target::Fit {
-            window: self.window_size(),
-            scale: self.ui.window().scale_factor() as f64,
+    fn set_hidden(&mut self, hidden: bool) {
+        if std::mem::replace(&mut self.screen.hidden, hidden) && !hidden {
+            for pane in self.tabs.iter_mut().filter(|pane| pane.is_on_screen()) {
+                pane.show_next_frame(&mut self.screen);
+            }
         }
     }
 
-    fn to_physical(&self, x: f32, y: f32) -> (f64, f64) {
-        let scale = self.ui.window().scale_factor() as f64;
-        (x as f64 * scale, y as f64 * scale)
+    /// Changes the settings here and in the file.
+    fn change_settings(&mut self, change: impl Fn(&mut Settings)) {
+        let saved = self.try_settings(change);
+        self.show_unsaved(saved);
     }
 
-    fn window_size(&self) -> Size {
-        let size = self.ui.window().size();
-        Size {
-            w: size.width as f64,
-            h: size.height as f64,
+    fn try_settings(&mut self, change: impl Fn(&mut Settings)) -> std::io::Result<()> {
+        let saved = self.settings.change(&self.settings_file, &change);
+        self.show_settings();
+        saved
+    }
+
+    fn show_unsaved(&self, saved: std::io::Result<()>) {
+        if let Err(e) = saved {
+            self.show_error(&format!("設定無法儲存，只在這個視窗有效：{e}"));
+        }
+    }
+
+    fn show_settings(&self) {
+        let (ui, settings) = (&self.screen.ui, &self.settings);
+        ui.set_settings_error(Default::default());
+        ui.set_frameless(cfg!(any(windows, test)) && !settings.title_bar);
+        ui.set_title_bar_setting(settings.title_bar);
+        ui.set_tabs_setting(settings.tabs);
+        ui.set_check_setting(settings.check);
+        ui.set_install_setting(settings.install);
+        ui.set_linked(settings.linked);
+        let period = Period::ALL.iter().position(|p| *p == settings.period);
+        ui.set_period_setting(period.unwrap_or_default() as i32);
+        self.show_updates();
+    }
+
+    fn show_error(&self, text: &str) {
+        self.screen.ui.set_settings_error(text.into());
+        self.screen.ui.set_settings_open(true);
+        self.show_updates();
+    }
+
+    fn set(&mut self, what: Setting, on: bool) {
+        self.change_settings(|s| match what {
+            Setting::Tabs => s.tabs = on,
+            Setting::TitleBar => s.title_bar = on,
+            Setting::Check => s.check = on,
+            Setting::Install => s.install = on,
+        });
+        if on && matches!(what, Setting::Check | Setting::Install) {
+            self.check_if_due();
+        }
+    }
+
+    fn set_period(&mut self, index: usize) {
+        if let Some(period) = Period::ALL.get(index) {
+            self.change_settings(|s| s.period = *period);
+            self.check_if_due();
         }
     }
 }
 
-fn display_name(path: &Path) -> String {
-    path.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default()
+fn new_window(paths: impl IntoIterator<Item = impl AsRef<OsStr>>) -> std::io::Result<Child> {
+    Command::new(std::env::current_exe()?)
+        .arg(NEW_WINDOW)
+        .args(paths)
+        .spawn()
+}
+
+/// What the user does in the window.
+fn connect(ui: &MainWindow) {
+    ui.on_resized(|| with_app(App::layout));
+    ui.on_navigate(|delta| with_app(|app| app.navigate(delta as isize)));
+    ui.on_press_pane(|slot| with_app(|app| app.press_pane(slot as usize)));
+    ui.on_zoom_by(|slot, delta, x, y| {
+        with_app(|app| app.change_view(slot as usize, |pane, s| pane.zoom_by(delta, x, y, s)));
+    });
+    ui.on_pan_by(|slot, dx, dy| {
+        with_app(|app| app.change_view(slot as usize, |pane, s| pane.pan_by(dx, dy, s)));
+    });
+    ui.on_toggle_zoom(|slot, x, y| {
+        with_app(|app| app.change_view(slot as usize, |pane, s| pane.toggle_zoom(x, y, s)));
+    });
+    ui.on_pinch_started(|slot| {
+        with_app(|app| app.change_view(slot as usize, |pane, _| pane.pinch_started()));
+    });
+    ui.on_pinch(|slot, scale, x, y| {
+        with_app(|app| app.change_view(slot as usize, |pane, s| pane.pinch(scale, x, y, s)));
+    });
+    ui.on_toggle_linked(|| with_app(App::toggle_linked));
+
+    ui.on_select_tab(|i| with_app(|app| app.select(i as usize)));
+    ui.on_step_tab(|delta| with_app(|app| app.step(delta as isize)));
+    ui.on_close_tab(|i| with_app(|app| app.close(i as usize)));
+    ui.on_join_tab(|i| with_app(|app| app.join(i as usize)));
+    ui.on_leave_tab(|i| with_app(|app| app.leave(i as usize)));
+    ui.on_separate_tab(|i| with_app(|app| app.separate(i as usize)));
+    ui.on_detach_tab(|i| with_app(|app| app.detach(i as usize)));
+    ui.on_close_window(|| with_app(|app| app.close_window()));
+
+    ui.on_settings_opened(|| with_app(|app| app.show_settings()));
+    ui.on_set(|what, on| with_app(|app| app.set(what, on)));
+    ui.on_set_period(|i| with_app(|app| app.set_period(i as usize)));
+    ui.on_check_now(|| with_app(|app| app.check_now()));
+    ui.on_update_now(|| with_app(|app| app.update_now()));
+    ui.on_skip_update(|| with_app(|app| app.skip_update()));
+    ui.on_restart(|| with_app(|app| app.restart()));
+    ui.on_go_back(|| with_app(|app| app.go_back()));
 }
 
 fn main() -> Result<(), slint::PlatformError> {
@@ -464,56 +590,58 @@ fn main() -> Result<(), slint::PlatformError> {
         std::process::exit(code);
     }
 
+    let mut args: Vec<_> = std::env::args_os().skip(1).collect();
+    let new_window = args.first().is_some_and(|arg| arg == NEW_WINDOW);
+    if new_window {
+        args.remove(0);
+    }
+    // Another process has another current folder.
+    let paths: Vec<PathBuf> = args
+        .into_iter()
+        .map(|arg| std::path::absolute(&arg).unwrap_or_else(|_| arg.into()))
+        .collect();
+    let settings_file = settings::file();
+    #[cfg(windows)]
+    let second = {
+        let first = instance::start();
+        if !first
+            && !new_window
+            && Settings::load(&settings_file).tabs
+            && instance::hand_over(&paths)
+        {
+            return Ok(());
+        }
+        !first
+    };
+    #[cfg(not(windows))]
+    let second = new_window;
+
     // Pinned in code so an inherited SLINT_BACKEND can't switch to a GPU renderer.
-    slint::BackendSelector::new()
+    let backend = slint::BackendSelector::new()
         .backend_name("winit".into())
-        .renderer_name("software".into())
-        .select()?;
-
-    let ui = MainWindow::new()?;
-    ui.on_navigate(|delta| with_app(|app| app.navigate(delta as isize)));
-    ui.on_resized(|| with_app(App::on_resized));
-    ui.on_zoom_by(|delta, x, y| with_app(|app| app.zoom_by(delta, x, y)));
-    ui.on_pan_by(|dx, dy| with_app(|app| app.pan_by(dx, dy)));
-    ui.on_toggle_zoom(|x, y| with_app(|app| app.toggle_zoom(x, y)));
-    ui.on_pinch_started(|| with_app(App::pinch_started));
-    ui.on_pinch(|scale, x, y| with_app(|app| app.pinch(scale, x, y)));
-
-    let decoder = worker::spawn("decode", |request: Request| {
-        let result = decode::decode(&request.path, request.target);
-        let _ = slint::invoke_from_event_loop(move || {
-            with_app(|app| app.on_decoded(request.generation, result))
-        });
-    });
-    let renderer = worker::spawn("render", |redraw: Redraw| {
-        let Redraw { view, source, region, screen } = redraw;
-        let pixels = match &source.vector {
-            Some(vector) => render::rasterize(vector, region, screen.w, screen.h),
-            None => render::render(&source, region, screen.w, screen.h, Quality::Smooth),
+        .renderer_name("software".into());
+    #[cfg(windows)]
+    let backend = backend.with_winit_window_attributes_hook(|attributes| {
+        use slint::winit_030::winit::platform::windows::{
+            CornerPreference, WindowAttributesExtWindows,
         };
-        let _ = slint::invoke_from_event_loop(move || with_app(|app| app.on_redrawn(view, pixels)));
+        // What a window with a title bar gets from Windows by itself.
+        attributes
+            .with_undecorated_shadow(true)
+            .with_corner_preference(CornerPreference::Round)
     });
+    backend.select()?;
 
-    APP.with_borrow_mut(|app| {
-        *app = Some(App {
-            ui: ui.clone_strong(),
-            decoder,
-            renderer,
-            view: 0,
-            folder: None,
-            generation: 0,
-            direction: 1,
-            shown: None,
-            pending: std::env::args_os().nth(1).map(PathBuf::from),
-            window_ready: false,
-            pinch_base: 1.0,
-            refine: slint::Timer::default(),
-            redecode: slint::Timer::default(),
-            animation: None,
-            next_frame: slint::Timer::default(),
-            hidden: false,
-        })
-    });
+    #[cfg(windows)]
+    dark_menus();
+    let ui = MainWindow::new()?;
+    connect(&ui);
+    #[cfg(windows)]
+    Theme::get(&ui).set_icon_font(icon_font().into());
+    let mut app = App::new(ui.clone_strong(), settings_file, settings::data());
+    app.pending = paths;
+    app.second = second;
+    APP.set(Some(app));
 
     #[cfg(target_os = "macos")]
     open_files::install(|path| with_app(|app| app.open_requested(path)));
@@ -530,9 +658,11 @@ fn main() -> Result<(), slint::PlatformError> {
     // so `changed width` doesn't fire, yet the image must be redrawn at the new density.
     ui.window().on_winit_window_event(|_, event| {
         // Slint applies the change after this filter returns.
-        let later = |f: fn(&mut App)| slint::Timer::single_shot(Duration::ZERO, move || with_app(f));
+        let later = |f: fn(&mut App)| {
+            slint::Timer::single_shot(Duration::ZERO, move || with_app(f));
+        };
         match event {
-            WindowEvent::ScaleFactorChanged { .. } => later(App::on_resized),
+            WindowEvent::ScaleFactorChanged { .. } => later(App::layout),
             WindowEvent::Occluded(true) => later(|app| app.set_hidden(true)),
             WindowEvent::Occluded(false) => later(|app| app.set_hidden(false)),
             // Windows reports minimizing as an empty size, never as `Occluded`.
@@ -549,6 +679,48 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     ui.run()?;
-    APP.with_borrow_mut(|app| *app = None);
+    APP.set(None);
+    update::finish();
     Ok(())
+}
+
+/// Context menus as dark as the window, whatever the colours of the system are.
+#[cfg(windows)]
+fn dark_menus() {
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
+    // Windows has no documented function for this; Explorer uses the same one.
+    const SET_PREFERRED_APP_MODE: usize = 135;
+    const FORCE_DARK: i32 = 2;
+    const FIRST_BUILD: u32 = 17763;
+    let build = windows_registry::LOCAL_MACHINE
+        .open(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion")
+        .and_then(|key| key.get_string("CurrentBuildNumber"));
+    if !build.is_ok_and(|build| build.parse().is_ok_and(|build: u32| build >= FIRST_BUILD)) {
+        return;
+    }
+    // SAFETY: since that build this number is a function that takes and returns an int.
+    unsafe {
+        let library = windows_sys::core::w!("uxtheme.dll");
+        let library = LoadLibraryExW(library, std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if library.is_null() {
+            return;
+        }
+        if let Some(function) = GetProcAddress(library, SET_PREFERRED_APP_MODE as *const u8) {
+            let set: extern "system" fn(i32) -> i32 = std::mem::transmute(function);
+            set(FORCE_DARK);
+        }
+    }
+}
+
+/// Windows 11 has a newer set of the same icons.
+#[cfg(windows)]
+fn icon_font() -> &'static str {
+    let fonts = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_default()).join("Fonts");
+    if fonts.join("SegoeIcons.ttf").exists() {
+        "Segoe Fluent Icons"
+    } else {
+        "Segoe MDL2 Assets"
+    }
 }
