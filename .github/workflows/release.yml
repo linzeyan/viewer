@@ -74,6 +74,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          file="viewer-${GITHUB_REF_NAME#v}-windows-x64.exe"
+          # What installed copies read to learn about this version (src/update.rs).
+          (cd dist && { echo "${GITHUB_REF_NAME#v}"; sha256sum "$file"; } >latest.txt)
+          cat dist/latest.txt
           ls -l dist
           gh release create "$GITHUB_REF_NAME" dist/* \
             --repo "$GITHUB_REPOSITORY" \
