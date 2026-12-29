@@ -1,5 +1,6 @@
 //! What the user chose, and what the updater remembers: `name=value` lines in one file.
 
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -187,32 +188,51 @@ pub fn now() -> u64 {
         .as_secs()
 }
 
-/// `%APPDATA%\Viewer\settings.txt`.
+/// `$XDG_CONFIG_HOME/viewer/settings.txt`, on Windows too.
 pub fn file() -> PathBuf {
-    folder("APPDATA", "AppData/Roaming").join("settings.txt")
+    folder(std::env::var_os("XDG_CONFIG_HOME"), &[".config"]).join("settings.txt")
 }
 
-/// `%LOCALAPPDATA%\Viewer`: the version before the last update.
+/// `$XDG_DATA_HOME/viewer`: the version before the last update.
 pub fn data() -> PathBuf {
-    folder("LOCALAPPDATA", "AppData/Local")
+    folder(std::env::var_os("XDG_DATA_HOME"), &[".local", "share"])
 }
 
-fn folder(variable: &str, default: &str) -> PathBuf {
-    if cfg!(windows) {
-        std::env::var_os(variable)
-            .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::home_dir().unwrap_or_default().join(default))
-            .join("Viewer")
-    } else {
-        std::env::home_dir()
-            .unwrap_or_default()
-            .join(".config/viewer")
-    }
+/// The specification says to ignore a value that isn't an absolute path.
+fn folder(set: Option<OsString>, default: &[&str]) -> PathBuf {
+    let base = set.map(PathBuf::from).filter(|base| base.is_absolute());
+    base.unwrap_or_else(|| {
+        let mut base = std::env::home_dir().unwrap_or_default();
+        base.extend(default);
+        base
+    })
+    .join("viewer")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 「設定改存xdg base dir」: up to v0.3.1 they were in %APPDATA% and %LOCALAPPDATA%.
+    #[test]
+    fn fb20261229c_files_are_in_the_xdg_folders() {
+        let home = std::env::home_dir().unwrap();
+        if std::env::var_os("XDG_CONFIG_HOME").is_none() {
+            let folder = home.join(".config").join("viewer");
+            assert_eq!(file(), folder.join("settings.txt"));
+        }
+        if std::env::var_os("XDG_DATA_HOME").is_none() {
+            assert_eq!(data(), home.join(".local").join("share").join("viewer"));
+        }
+        let elsewhere = std::env::temp_dir();
+        for (set, base) in [
+            (elsewhere.clone().into_os_string(), elsewhere),
+            ("not/absolute".into(), home.join(".config")),
+            ("".into(), home.join(".config")),
+        ] {
+            assert_eq!(folder(Some(set), &[".config"]), base.join("viewer"));
+        }
+    }
 
     #[test]
     fn what_is_written_is_read_back() {
