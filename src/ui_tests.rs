@@ -263,6 +263,54 @@ impl Driver {
     }
 }
 
+/// 「A GIF takes 84 % of a core while the window is minimized」: without a title bar Windows gives
+/// a minimized window a small size, not an empty one, and the pictures were fitted to that too.
+fn fb20261229a_a_minimized_window_does_nothing(d: &mut Driver) {
+    let file = d.dir.path().join("moving/a.gif");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let mut gif = image::codecs::gif::GifEncoder::new(std::fs::File::create(&file).unwrap());
+    for color in [RED, GREEN, BLUE, GOLD] {
+        let [r, g, b] = color;
+        let picture = image::RgbaImage::from_pixel(300, 200, image::Rgba([r, g, b, 255]));
+        let delay = image::Delay::from_numer_denom_ms(400, 1);
+        gif.encode_frame(image::Frame::from_parts(picture, 0, 0, delay))
+            .unwrap();
+    }
+    drop(gif);
+    d.open(&[&file]);
+
+    // How often something is drawn or decoded in a second.
+    let work = |d: &Driver| {
+        let numbers = || {
+            let mut numbers = 0;
+            with_app(|app| numbers = app.screen.numbers);
+            numbers
+        };
+        let (before, start) = (numbers(), Instant::now());
+        while start.elapsed() < Duration::from_secs(1) {
+            d.turn();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        numbers() - before
+    };
+    let resize = |d: &Driver, minimized: bool, size: PhysicalSize| {
+        d.window.window().set_minimized(minimized);
+        d.window.set_size(size);
+        with_app(App::on_window_resized);
+    };
+    assert!(work(d) >= 2, "it plays");
+    resize(d, true, PhysicalSize::new(280, 49));
+    assert_eq!(work(d), 0, "minimized");
+    let red = d.image("moving/b.png", 300, 200, RED);
+    with_app(|app| app.open(vec![red.clone()]));
+    resize(d, false, SIZE);
+    d.settle();
+    assert_eq!(d.color(0), RED, "opened while it was minimized");
+    d.keys(&[Key::Control], "w");
+    assert!(work(d) >= 2, "it plays again");
+    d.keys(&[Key::Control], "w");
+}
+
 const RED: [u8; 3] = [200, 40, 40];
 const GREEN: [u8; 3] = [40, 160, 60];
 const BLUE: [u8; 3] = [40, 70, 200];
@@ -273,6 +321,7 @@ fn a_window_with_tabs() {
     let mut d = Driver::new();
     d.shot("empty");
     assert!(d.tabs().is_empty());
+    fb20261229a_a_minimized_window_does_nothing(&mut d);
 
     let red = d.image("trip/IMG_20260101_120001.png", 3000, 2000, RED);
     let green = d.image("trip/IMG_20260101_120002.png", 3000, 2000, GREEN);

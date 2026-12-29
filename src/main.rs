@@ -241,7 +241,8 @@ impl App {
 
     /// Brings the window in line with the tabs: which pictures are on screen, and where.
     fn layout(&mut self) {
-        if !self.window_ready {
+        // The size of a minimized window says nothing about the one it will have again.
+        if !self.window_ready || self.screen.ui.window().is_minimized() {
             return;
         }
         let visible = self.tabs.visible();
@@ -472,10 +473,15 @@ impl App {
 
     fn set_hidden(&mut self, hidden: bool) {
         if std::mem::replace(&mut self.screen.hidden, hidden) && !hidden {
+            self.layout();
             for pane in self.tabs.iter_mut().filter(|pane| pane.is_on_screen()) {
                 pane.show_next_frame(&mut self.screen);
             }
         }
+    }
+
+    fn on_window_resized(&mut self) {
+        self.set_hidden(self.screen.ui.window().is_minimized());
     }
 
     /// Changes the settings here and in the file.
@@ -665,14 +671,8 @@ fn main() -> Result<(), slint::PlatformError> {
             WindowEvent::ScaleFactorChanged { .. } => later(App::layout),
             WindowEvent::Occluded(true) => later(|app| app.set_hidden(true)),
             WindowEvent::Occluded(false) => later(|app| app.set_hidden(false)),
-            // Windows reports minimizing as an empty size, never as `Occluded`.
-            WindowEvent::Resized(size) if cfg!(windows) => {
-                if size.width == 0 || size.height == 0 {
-                    later(|app| app.set_hidden(true));
-                } else {
-                    later(|app| app.set_hidden(false));
-                }
-            }
+            // Windows reports minimizing as a change of size, never as `Occluded`.
+            WindowEvent::Resized(_) if cfg!(windows) => later(App::on_window_resized),
             _ => {}
         }
         EventResult::Propagate
