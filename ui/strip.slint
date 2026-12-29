@@ -148,7 +148,7 @@ component TabButton inherits Rectangle {
         if root.tab.counter != "": Text {
             text: root.tab.counter;
             color: Theme.text-dim;
-            font-size: 11px;
+            font-size: 12px;
             vertical-alignment: center;
             horizontal-stretch: 0;
         }
@@ -293,7 +293,8 @@ export component Strip inherits Rectangle {
                 glyph: "\u{e713}";
                 name: root.news ? "設定（有新版）" : "設定";
                 glyph-color: root.settings-open || self.has-hover ? Theme.text : Theme.text-dim;
-                background: root.settings-open ? Theme.raised : self.has-hover ? Theme.hover : transparent;
+                hover-background: root.settings-open ? Theme.raised : Theme.hover;
+                resting-background: root.settings-open ? Theme.raised : transparent;
                 clicked => {
                     root.toggle-settings();
                 }

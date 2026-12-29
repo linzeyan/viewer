@@ -46,6 +46,7 @@ export component IconButton inherits Rectangle {
     in property <string> name;
     in property <length> glyph-size: 14px;
     in property <brush> glyph-color: touch.has-hover ? Theme.text : Theme.text-dim;
+    in property <brush> resting-background: transparent;
     in property <brush> hover-background: Theme.hover;
     in property <brush> pressed-background: Theme.pressed;
     out property <bool> has-hover: touch.has-hover;
@@ -53,7 +54,7 @@ export component IconButton inherits Rectangle {
     callback right-clicked();
 
     background: touch.pressed ? root.pressed-background
-        : touch.has-hover ? root.hover-background : transparent;
+        : touch.has-hover ? root.hover-background : root.resting-background;
     accessible-role: button;
     accessible-label: root.name;
     accessible-action-default => {
