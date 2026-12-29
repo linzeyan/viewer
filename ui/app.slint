@@ -105,6 +105,8 @@ export component MainWindow inherits Window {
     in property <[PaneView]> panes;
     in property <int> focused-pane;
     in property <bool> linked;
+    // Changing it draws all of the window again.
+    in-out property <int> repaint;
 
     in property <[TabView]> tabs;
     in property <int> active-tab;
@@ -161,7 +163,10 @@ export component MainWindow inherits Window {
     preferred-height: 800px;
     min-width: 420px;
     min-height: 300px;
-    background: Theme.canvas;
+    background: {
+        root.repaint;
+        Theme.canvas
+    }
     default-font-family: "Segoe UI";
     forward-focus: keys;
     no-frame: root.frameless;

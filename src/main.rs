@@ -473,6 +473,9 @@ impl App {
 
     fn set_hidden(&mut self, hidden: bool) {
         if std::mem::replace(&mut self.screen.hidden, hidden) && !hidden {
+            // The window may have lost what it showed, and Slint draws only what changes.
+            let ui = &self.screen.ui;
+            ui.set_repaint(ui.get_repaint().wrapping_add(1));
             self.layout();
             for pane in self.tabs.iter_mut().filter(|pane| pane.is_on_screen()) {
                 pane.show_next_frame(&mut self.screen);
