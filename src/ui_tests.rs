@@ -14,6 +14,9 @@ use slint::{ComponentHandle, LogicalPosition, Model, PhysicalSize, Rgb8Pixel, Sh
 
 use super::*;
 
+#[path = "stress_app.rs"]
+mod stress_app;
+
 type Queue = Arc<Mutex<Vec<Box<dyn FnOnce() + Send>>>>;
 
 struct Memory {

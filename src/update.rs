@@ -18,6 +18,10 @@ const RELEASES: &str = match option_env!("VIEWER_RELEASES") {
     Some(releases) => releases,
     None => "https://github.com/linzeyan/viewer/releases",
 };
+/// Far more than a release has, in bytes: a server that sends something else must not fill the
+/// memory.
+const LIST_LIMIT: usize = 64 << 10;
+const PROGRAM_LIMIT: usize = 100 << 20;
 /// The picture comes first.
 const FIRST: Duration = Duration::from_secs(5);
 /// How often a window that stays open looks whether a check is due.
@@ -317,7 +321,11 @@ struct Release {
 }
 
 fn newest(releases: &str) -> Result<Release, String> {
-    let list = system::fetch(&format!("{releases}/latest/download/latest.txt"), &|_| {})?;
+    let list = system::fetch(
+        &format!("{releases}/latest/download/latest.txt"),
+        LIST_LIMIT,
+        &|_| {},
+    )?;
     parse(&String::from_utf8_lossy(&list))
         .ok_or("這次發行的 latest.txt 不完整，請稍後再試。".into())
 }
@@ -342,6 +350,7 @@ fn update(
         can_replace(exe).map_err(|e| cannot_write(exe, &e))?;
         let program = system::fetch(
             &format!("{releases}/download/v{version}/{}", asset(&version)),
+            PROGRAM_LIMIT,
             progress,
         )?;
         if system::sha256(&program) != sha256 {
@@ -539,8 +548,9 @@ mod system {
         })
     }
 
-    /// With the proxy and the certificates of Windows. `progress` gets 0 to 1.
-    pub fn fetch(url: &str, progress: &dyn Fn(f32)) -> Result<Vec<u8>, String> {
+    /// With the proxy and the certificates of Windows. Gives up after `limit` bytes. `progress`
+    /// gets 0 to 1.
+    pub fn fetch(url: &str, limit: usize, progress: &dyn Fn(f32)) -> Result<Vec<u8>, String> {
         // Never what Windows kept of an earlier answer.
         let flags = INTERNET_FLAG_RELOAD
             | INTERNET_FLAG_NO_CACHE_WRITE
@@ -565,7 +575,7 @@ mod system {
                 InternetSetOptionW(internet, option, (&raw const timeout).cast(), length);
             }
             let request = InternetOpenUrlW(internet, wide(url).as_ptr(), null(), 0, flags, 0);
-            let answer = read(request, progress);
+            let answer = read(request, limit, progress);
             InternetCloseHandle(request);
             InternetCloseHandle(internet);
             answer
@@ -574,6 +584,7 @@ mod system {
 
     unsafe fn read(
         request: *const std::ffi::c_void,
+        limit: usize,
         progress: &dyn Fn(f32),
     ) -> Result<Vec<u8>, String> {
         let failed = || {
@@ -623,6 +634,9 @@ mod system {
                 return Ok(data);
             }
             data.extend_from_slice(&piece[..got as usize]);
+            if data.len() > limit {
+                return Err("收到的檔案太大，不是 Viewer 的發行檔，請稍後再試。".into());
+            }
             if total > 0 {
                 let now = data.len() as u64 * 100 / total as u64;
                 if now > percent {
@@ -686,7 +700,7 @@ mod system {
         Err(NO.into())
     }
 
-    pub fn fetch(_: &str, _: &dyn Fn(f32)) -> Result<Vec<u8>, String> {
+    pub fn fetch(_: &str, _: usize, _: &dyn Fn(f32)) -> Result<Vec<u8>, String> {
         Err(NO.into())
     }
 
@@ -1015,6 +1029,24 @@ mod windows_tests {
         fails(&Releases::stalling(), "連不到 GitHub");
     }
 
+    /// fb20261230b: whatever the server sent was kept in memory until it ended, 2 GB too.
+    #[test]
+    fn fb20261230b_an_answer_far_too_large_is_refused() {
+        let (releases, installed) = (Releases::default(), Installed::new(b"old"));
+        let url = releases.start();
+        let update = || update(&url, &installed.exe, &installed.data, "0.1.0", &|_| {});
+        releases.set("/list", &vec![b'0'; 1 << 20]);
+        let list = update().unwrap_err();
+        releases.publish("0.2.0", &vec![7; 101 << 20]);
+        let program = update().unwrap_err();
+        assert!(
+            [&list, &program].iter().all(|why| why.contains("太大")),
+            "{list} {program}"
+        );
+        assert_eq!(fs::read(&installed.exe).unwrap(), b"old");
+        assert_eq!(installed.files(), 1);
+    }
+
     #[test]
     fn one_earlier_version_is_kept_and_only_a_finished_update_drops_the_one_before() {
         let (releases, installed) = (Releases::default(), Installed::new(b"0.3"));
@@ -1038,5 +1070,112 @@ mod windows_tests {
         assert_eq!(update(), Ok("0.0.4".into()));
         assert_eq!(versions(), ["0.0.3"]);
         assert_eq!(fs::read(&installed.exe).unwrap(), b"0.4");
+    }
+
+    /// How a server misbehaves.
+    #[derive(Clone, Copy, Debug)]
+    enum Bad {
+        /// A quarter of a second between the pieces.
+        Slow,
+        /// Closes the connection halfway.
+        CutOff,
+        /// 2 GB, and says so.
+        Huge,
+        /// 2 GB without saying so.
+        Endless,
+        Refuses,
+    }
+
+    /// Answers one request like `bad` with `body`, and returns how much was taken.
+    fn misbehave(stream: &mut std::net::TcpStream, bad: Bad, body: &[u8]) -> u64 {
+        const HUGE: u64 = 2 << 30;
+        let (status, length) = match bad {
+            Bad::Refuses => ("503 Service Unavailable", 0),
+            Bad::Huge | Bad::Endless => ("200 OK", HUGE),
+            Bad::Slow | Bad::CutOff => ("200 OK", body.len() as u64),
+        };
+        let mut head = format!("HTTP/1.1 {status}\r\nConnection: close\r\n");
+        if !matches!(bad, Bad::Endless) {
+            head += &format!("Content-Length: {length}\r\n");
+        }
+        let _ = stream.write_all((head + "\r\n").as_bytes());
+        let pieces: Box<dyn Iterator<Item = &[u8]>> = match bad {
+            Bad::Refuses => Box::new(std::iter::empty()),
+            Bad::CutOff => Box::new(std::iter::once(&body[..body.len() / 2])),
+            Bad::Slow => Box::new(body.chunks(body.len().div_ceil(8))),
+            Bad::Huge | Bad::Endless => {
+                let piece: &'static [u8] = &[b'x'; 1 << 20];
+                Box::new(std::iter::repeat_n(piece, (HUGE >> 20) as usize))
+            }
+        };
+        let mut taken = 0;
+        for piece in pieces {
+            if stream.write_all(piece).is_err() {
+                break;
+            }
+            taken += piece.len() as u64;
+            if matches!(bad, Bad::Slow) {
+                thread::sleep(Duration::from_millis(250));
+            }
+        }
+        taken
+    }
+
+    /// The list or the program comes from a server that misbehaves. `CASE` names one, because
+    /// the highest memory is that of the whole process.
+    #[test]
+    #[ignore = "load test"]
+    fn stress_bad_server() {
+        use Bad::*;
+        let case = std::env::var("CASE").expect("CASE");
+        let (what, bad) = case.split_once('-').expect("list-... or program-...");
+        let bad = *[Slow, CutOff, Huge, Endless, Refuses]
+            .iter()
+            .find(|b| format!("{b:?}").eq_ignore_ascii_case(bad))
+            .expect("a kind");
+        let in_list = what == "list";
+        let program = vec![7u8; 12 << 20];
+        let list = format!("0.2.0\n{}  {}\n", system::sha256(&program), asset("0.2.0"));
+        let installed = Installed::new(b"old");
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        let (tx, taken) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            for mut stream in server.incoming().flatten() {
+                let mut lines = BufReader::new(stream.try_clone().unwrap())
+                    .lines()
+                    .map_while(Result::ok);
+                let is_list = lines.next().unwrap_or_default().contains("latest.txt");
+                lines.find(|line| line.is_empty());
+                let body = if is_list { list.as_bytes() } else { &program };
+                if is_list == in_list {
+                    let _ = tx.send(misbehave(&mut stream, bad, body));
+                } else {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(&[head.as_bytes(), body].concat());
+                }
+            }
+        });
+        let before = crate::stress::footprint().0;
+        let start = Instant::now();
+        let result = update(&url, &installed.exe, &installed.data, "0.1.0", &|_| {});
+        let ms = start.elapsed().as_millis();
+        let peak = crate::stress::footprint().1 - before;
+        let taken = taken.recv_timeout(Duration::from_secs(5)).unwrap_or(0) >> 20;
+        println!("{case}: {result:?}");
+        println!(
+            r#"PERF {{"item":"update, {case}","ms":{ms},"taken_mb":{taken},"extra_peak_mb":{peak:.0},"installed":{}}}"#,
+            result.is_ok()
+        );
+        assert_eq!(result.is_ok(), matches!(bad, Slow));
+        assert_eq!(
+            installed.files(),
+            if result.is_ok() { 2 } else { 1 },
+            "a part of a download is left"
+        );
+        assert_eq!(kept(&installed.data).len(), usize::from(result.is_ok()));
     }
 }

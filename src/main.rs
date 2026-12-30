@@ -15,7 +15,7 @@ mod pane;
 mod register;
 mod render;
 mod settings;
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod stress;
 mod tabs;
 #[cfg(test)]
@@ -127,6 +127,7 @@ impl App {
                 rows,
                 numbers: 0,
                 hidden: false,
+                listed: None,
             },
             tabs: Tabs::new(),
             strip,
@@ -241,6 +242,8 @@ impl App {
 
     /// Brings the window in line with the tabs: which pictures are on screen, and where.
     fn layout(&mut self) {
+        // What was listed for an earlier event may have changed since.
+        self.screen.listed = None;
         // The size of a minimized window says nothing about the one it will have again.
         if !self.window_ready || self.screen.ui.window().is_minimized() {
             return;
@@ -284,6 +287,7 @@ impl App {
             self.placed.push((pane.id(), area));
             pane.place(slot, area, &mut self.screen);
         }
+        self.screen.listed = None;
         self.show_tabs();
     }
 

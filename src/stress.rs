@@ -1,7 +1,7 @@
 //! Load tests, never run by `make check`. `docs/scripts/stress.sh` drives them.
 //!
-//! Each prints `PERF` lines. `file` runs once per process so the peak footprint it reports
-//! belongs to that file alone.
+//! Each prints lines of `PERF {json}`. `file` runs once per process so the peak footprint it
+//! reports belongs to that file alone.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -29,7 +29,8 @@ fn median(mut v: Vec<f64>) -> f64 {
 }
 
 /// (now, highest so far) in MB.
-fn footprint() -> (f64, f64) {
+#[cfg(target_os = "macos")]
+pub fn footprint() -> (f64, f64) {
     let mut info = std::mem::MaybeUninit::<libc::rusage_info_v4>::zeroed();
     let info = unsafe {
         let code = libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V4, info.as_mut_ptr().cast());
@@ -38,6 +39,33 @@ fn footprint() -> (f64, f64) {
     };
     let mb = |bytes: u64| bytes as f64 / 1048576.0;
     (mb(info.ri_phys_footprint), mb(info.ri_lifetime_max_phys_footprint))
+}
+
+#[cfg(target_os = "linux")]
+pub fn footprint() -> (f64, f64) {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let mb = |name: &str| {
+        let line = status.lines().find_map(|line| line.strip_prefix(name)).unwrap();
+        line.trim().trim_end_matches("kB").trim().parse::<f64>().unwrap() / 1024.0
+    };
+    (mb("VmRSS:"), mb("VmHWM:"))
+}
+
+/// Private bytes, which the task manager calls committed memory. Wine doesn't count them:
+/// stress-wine.sh reads the process from outside.
+#[cfg(windows)]
+pub fn footprint() -> (f64, f64) {
+    use windows_sys::Win32::System::ProcessStatus::*;
+    let size = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    let mut info = PROCESS_MEMORY_COUNTERS_EX { cb: size, ..Default::default() };
+    // SAFETY: `info` is as large as it is said to be.
+    let ok = unsafe {
+        let process = windows_sys::Win32::System::Threading::GetCurrentProcess();
+        GetProcessMemoryInfo(process, (&raw mut info).cast(), size)
+    };
+    assert_ne!(ok, 0);
+    let mb = |bytes: usize| bytes as f64 / 1048576.0;
+    (mb(info.PrivateUsage), mb(info.PeakPagefileUsage))
 }
 
 fn zoomed(source: &Source, zoom: f64) -> Viewport {
@@ -74,17 +102,20 @@ fn open_and_zoom() {
     let (now, peak) = footprint();
     let source = match fitted {
         Ok(source) => source,
-        Err(e) => return println!("PERF {name:<22} fit {fit_ms:7.1} ms  peak {peak:6.0} MB  {e:?}"),
+        Err(e) => {
+            println!(r#"PERF {{"item":"{name} refused","ms":{fit_ms:.1},"peak_mb":{peak:.0}}}"#);
+            return println!("{name}: {e:?}");
+        }
     };
     let kept = format!("{}x{}", source.pixels.width(), source.pixels.height());
-    println!("PERF {name:<22} fit {fit_ms:7.1} ms  peak {peak:6.0} MB  then {now:5.0} MB  {kept}");
+    println!(r#"PERF {{"item":"{name} fit","ms":{fit_ms:.1},"peak_mb":{peak:.0},"then_mb":{now:.0},"size":"{kept}"}}"#);
     if source.vector.is_none() {
         drop(source);
         let start = Instant::now();
         let source = decode(&path, Target::Full).unwrap();
         let full_ms = ms(start);
         let (now, peak) = footprint();
-        println!("PERF {name:<22} full {full_ms:6.1} ms  peak {peak:6.0} MB  then {now:5.0} MB");
+        println!(r#"PERF {{"item":"{name} full","ms":{full_ms:.1},"peak_mb":{peak:.0},"then_mb":{now:.0}}}"#);
         views(&name, &source);
     } else {
         views(&name, &source);
@@ -99,9 +130,9 @@ fn views(name: &str, source: &Source) {
         }
         let fast = median((0..9).map(|_| present(source, &view, Quality::Fast)).collect());
         let smooth = median((0..5).map(|_| present(source, &view, Quality::Smooth)).collect());
-        println!("PERF {name:<22} zoom {zoom:4}x fit  moving {fast:5.1} ms  settled {smooth:7.1} ms");
+        println!(r#"PERF {{"item":"{name} zoom {zoom}x","moving_ms":{fast:.1},"settled_ms":{smooth:.1}}}"#);
     }
-    println!("PERF {name:<22} after zooming, footprint {:.0} MB", footprint().0);
+    println!(r#"PERF {{"item":"{name} after zooming","then_mb":{:.0}}}"#, footprint().0);
 }
 
 #[test]
@@ -123,7 +154,7 @@ fn animations() {
         }
         let (total, now) = (cpu_seconds() - cpu, footprint().0);
         println!(
-            "PERF {name:<22} {:5.1} ms CPU per frame, {:5.1} ms of it on the UI thread, at most {:4.0} fps, {now:.0} MB",
+            r#"PERF {{"item":"{name} playing","cpu_ms_per_frame":{:.1},"ui_ms_per_frame":{:.1},"fps":{:.0},"then_mb":{now:.0}}}"#,
             total * 1000.0 / shown,
             median(on_ui),
             shown / start.elapsed().as_secs_f64(),
@@ -131,7 +162,28 @@ fn animations() {
     }
 }
 
-fn cpu_seconds() -> f64 {
+#[cfg(target_os = "linux")]
+pub fn cpu_seconds() -> f64 {
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+    let fields: Vec<&str> = stat.rsplit_once(") ").unwrap().1.split(' ').collect();
+    // User and system time, in ticks of 10 ms.
+    fields[11..13].iter().map(|ticks| ticks.parse::<f64>().unwrap() / 100.0).sum()
+}
+
+#[cfg(windows)]
+pub fn cpu_seconds() -> f64 {
+    use windows_sys::Win32::{Foundation::FILETIME, System::Threading::*};
+    let mut times = [FILETIME::default(); 4];
+    let [created, ended, kernel, user] = &mut times;
+    // SAFETY: four places for four times.
+    let ok = unsafe { GetProcessTimes(GetCurrentProcess(), created, ended, kernel, user) };
+    assert_ne!(ok, 0);
+    let secs = |t: &FILETIME| ((t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64) as f64 / 1e7;
+    secs(&times[2]) + secs(&times[3])
+}
+
+#[cfg(target_os = "macos")]
+pub fn cpu_seconds() -> f64 {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
     let usage = unsafe {
         libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr());
@@ -152,7 +204,7 @@ fn flip() {
             kept = Some(decode(&inputs().join(name), FIT).unwrap());
         }
         let (now, peak) = footprint();
-        println!("PERF flip after {:3} images  {now:5.0} MB  peak {peak:.0} MB", (round + 1) * names.len());
+        println!(r#"PERF {{"item":"flip after {} images","then_mb":{now:.0},"peak_mb":{peak:.0}}}"#, (round + 1) * names.len());
     }
     drop(kept);
 }
@@ -194,9 +246,12 @@ fn damaged() {
             slowest = slowest.max(ms(start));
         }
         let peak = footprint().1;
-        println!("PERF damaged {format:?}: {opened} of 3000 opened, {} panics, slowest {slowest:.0} ms, peak {peak:.0} MB", panics.len());
+        println!(
+            r#"PERF {{"item":"3000 damaged {format:?}","opened":{opened},"panics":{},"slowest_ms":{slowest:.0},"peak_mb":{peak:.0}}}"#,
+            panics.len()
+        );
         panics.dedup();
-        panics.iter().take(5).for_each(|p| println!("PERF   panicked: {p}"));
+        panics.iter().take(5).for_each(|p| println!("panicked: {p}"));
     }
 }
 
@@ -218,12 +273,12 @@ fn folder() {
             std::hint::black_box(Folder::open(Path::new(&first)).unwrap());
             ms(start)
         });
-        println!("PERF folder of {count:6}: open {:7.1} ms", median(times.collect()));
+        println!(r#"PERF {{"item":"folder of {count}","open_ms":{:.1}}}"#, median(times.collect()));
     }
     let mut folder = Folder::open(&dir.path().join("IMG_202600_0.jpg")).unwrap();
     let start = Instant::now();
     for _ in 0..10_000 {
         folder.remove_current(1);
     }
-    println!("PERF removing 10000 deleted files: {:.1} ms", ms(start));
+    println!(r#"PERF {{"item":"removing 10000 deleted files","ms":{:.1}}}"#, ms(start));
 }

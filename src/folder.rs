@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 pub const EXTENSIONS: &[&str] = &[
     "jpg", "jpeg", "jpe", "jfif", "png", "gif", "webp", "bmp", "tif", "tiff", "svg",
@@ -14,9 +15,12 @@ pub fn is_supported(path: &Path) -> bool {
 }
 
 /// The images in one folder, in the order Finder and Explorer show them.
+#[derive(Clone)]
 pub struct Folder {
-    files: Vec<PathBuf>,
+    files: Rc<Vec<PathBuf>>,
     index: usize,
+    /// The file it was opened with is listed although it isn't an image of the folder.
+    added: bool,
 }
 
 impl Folder {
@@ -25,7 +29,7 @@ impl Folder {
     /// `path` is kept even when its extension isn't recognized: the user chose to open it.
     pub fn open(path: &Path) -> io::Result<Self> {
         let dir = path.parent().unwrap_or(Path::new("."));
-        let mut files: Vec<PathBuf> = std::fs::read_dir(dir)?
+        let mut files: Vec<(String, PathBuf)> = std::fs::read_dir(dir)?
             .filter_map(|entry| {
                 let entry = entry.ok()?;
                 let path = entry.path();
@@ -33,15 +37,23 @@ impl Folder {
                 (is_supported(&path)
                     && !is_hidden(&path)
                     && (kind.is_file() || kind.is_symlink() && path.is_file()))
-                .then_some(path)
+                .then(|| (file_name(&path).into_owned(), path))
             })
             .collect();
-        if !files.iter().any(|p| p == path) {
-            files.push(path.to_path_buf());
+        let added = !files.iter().any(|(_, p)| p == path);
+        if added {
+            files.push((file_name(path).into_owned(), path.to_path_buf()));
         }
-        files.sort_by(|a, b| natural_cmp(&file_name(a), &file_name(b)));
+        files.sort_by(|(a, _), (b, _)| natural_cmp(a, b));
+        let files: Vec<PathBuf> = files.into_iter().map(|(_, path)| path).collect();
         let index = files.iter().position(|p| p == path).unwrap_or(0);
-        Ok(Self { files, index })
+        Ok(Self { files: Rc::new(files), index, added })
+    }
+
+    /// The same list, pointing at `path`, if that is what `open` would list for it.
+    pub fn at(&self, path: &Path) -> Option<Self> {
+        let index = self.files.iter().position(|p| p == path)?;
+        (!self.added).then(|| Self { index, ..self.clone() })
     }
 
     pub fn current(&self) -> Option<&Path> {
@@ -67,7 +79,7 @@ impl Folder {
         if self.files.is_empty() {
             return;
         }
-        self.files.remove(self.index);
+        Rc::make_mut(&mut self.files).remove(self.index);
         // After removal the next file already sits at `index`; going backwards needs one step back.
         if direction < 0 || self.index >= self.files.len() {
             self.index = self.index.saturating_sub(1);
@@ -149,6 +161,22 @@ mod tests {
         let dir = folder_with(&["a.jpg", "photo.dat"]);
         let folder = Folder::open(&dir.path().join("photo.dat")).unwrap();
         assert_eq!(folder.current().unwrap(), dir.path().join("photo.dat"));
+    }
+
+    #[test]
+    fn a_list_is_shared_only_by_files_that_would_list_the_same() {
+        let dir = folder_with(&["1.jpg", "2.jpg", "photo.dat"]);
+        let file = |name: &str| dir.path().join(name);
+        let first = Folder::open(&file("1.jpg")).unwrap();
+        let mut second = first.at(&file("2.jpg")).unwrap();
+        assert_eq!((first.position(), second.position()), ((1, 2), (2, 2)));
+        assert!(first.at(&file("photo.dat")).is_none());
+        assert!(first.at(Path::new("elsewhere/1.jpg")).is_none());
+        let odd = Folder::open(&file("photo.dat")).unwrap();
+        assert!(odd.at(&file("1.jpg")).is_none(), "it doesn't count photo.dat");
+
+        second.remove_current(1);
+        assert_eq!((names(&first).len(), names(&second).len()), (2, 1));
     }
 
     #[test]

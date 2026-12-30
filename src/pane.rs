@@ -32,6 +32,8 @@ pub struct Screen {
     pub numbers: u64,
     /// Minimized, or covered by other windows: animations wait.
     pub hidden: bool,
+    /// The folder listed last, while panes are being placed: often it is the same for all.
+    pub listed: Option<Folder>,
 }
 
 impl Screen {
@@ -180,6 +182,11 @@ impl Pane {
         self.shown.is_some() || self.animation.is_some()
     }
 
+    #[cfg(test)]
+    pub fn holds_original(&self) -> bool {
+        self.shown.as_ref().is_some_and(|shown| shown.source.is_full_resolution())
+    }
+
     /// Puts the pane on screen, or moves it.
     pub fn place(&mut self, slot: usize, area: ScreenRect, screen: &mut Screen) {
         let was = self.slot.replace(slot);
@@ -213,8 +220,10 @@ impl Pane {
 
     /// Lists the folder and loads the file, also when both were loaded before.
     pub fn open(&mut self, screen: &mut Screen) {
-        match Folder::open(&self.path) {
+        let listed = screen.listed.as_ref().and_then(|folder| folder.at(&self.path));
+        match listed.map_or_else(|| Folder::open(&self.path), Ok) {
             Ok(folder) => {
+                screen.listed = Some(folder.clone());
                 self.folder = Some(folder);
                 self.direction = 1;
                 self.load_current(screen);
