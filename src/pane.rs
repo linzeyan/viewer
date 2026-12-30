@@ -18,6 +18,8 @@ use crate::{MainWindow, PaneView, with_pane};
 const REFINE_DELAY: Duration = Duration::from_millis(150);
 /// How long a window resize must settle before the image is decoded again at the new size.
 const REDECODE_DELAY: Duration = Duration::from_millis(250);
+/// How long the original stays once the view doesn't need it: zooming in again soon is sharp at once.
+const RELEASE_DELAY: Duration = Duration::from_secs(5);
 /// Slint reports one mouse-wheel notch as 60 logical pixels; each notch zooms by 1.1×.
 const WHEEL_NOTCH: f64 = 60.0;
 
@@ -61,22 +63,27 @@ pub struct Redraw {
     source: Source,
     region: ImageRect,
     screen: ScreenRect,
+    then: Then,
 }
 
+/// What happens with a redraw if the pane still shows the same view.
+pub type Then = fn(&mut Pane, Pixels, &mut Screen);
+
 impl Redraw {
-    pub fn draw(self) -> (u64, Pixels) {
+    pub fn draw(self) -> (u64, Pixels, Then) {
         let Redraw {
             view,
             source,
             region,
             screen,
+            then,
             ..
         } = self;
         let pixels = match &source.vector {
             Some(vector) => render::rasterize(vector, region, screen.w, screen.h),
             None => render::render(&source, region, screen.w, screen.h, Quality::Smooth),
         };
-        (view, pixels)
+        (view, pixels, then)
     }
 }
 
@@ -110,6 +117,7 @@ pub struct Pane {
     pinch_base: f64,
     refine: slint::Timer,
     redecode: slint::Timer,
+    release: slint::Timer,
     animation: Option<mpsc::Receiver<anim::Frame>>,
     next_frame: slint::Timer,
 }
@@ -136,6 +144,7 @@ impl Pane {
             pinch_base: 1.0,
             refine: slint::Timer::default(),
             redecode: slint::Timer::default(),
+            release: slint::Timer::default(),
             animation: None,
             next_frame: slint::Timer::default(),
         }
@@ -215,6 +224,7 @@ impl Pane {
         self.animation = None;
         self.refine.stop();
         self.redecode.stop();
+        self.release.stop();
         self.next_frame.stop();
     }
 
@@ -496,18 +506,54 @@ impl Pane {
             source: shown.source.clone(),
             region,
             screen: rect,
+            then: Pane::on_redrawn,
         });
     }
 
-    pub fn on_redrawn(&mut self, pixels: Pixels, screen: &mut Screen) {
+    fn on_redrawn(&mut self, pixels: Pixels, screen: &mut Screen) {
         if let Some(slot) = self.slot {
             screen.update(slot, |row| row.frame = pixels.to_image());
+        }
+        self.after(&self.release, RELEASE_DELAY, Pane::release_original);
+    }
+
+    /// Makes a fitted copy of the original on the render thread, unless the view needs more.
+    fn release_original(&mut self, screen: &mut Screen) {
+        let (Some(shown), Some(slot)) = (&self.shown, self.slot) else {
+            return;
+        };
+        let source = &shown.source;
+        if source.vector.is_some() || self.animation.is_some() {
+            return;
+        }
+        let Some((region, rect)) = Viewport::fit(source.full, self.window()).visible() else {
+            return;
+        };
+        if rect.w >= source.pixels.width() || shown.needs_more_than(rect.w) {
+            return;
+        }
+        let _ = screen.renderer.send(Redraw {
+            slot,
+            view: self.view,
+            source: source.clone(),
+            region,
+            screen: rect,
+            then: Pane::on_released,
+        });
+    }
+
+    fn on_released(&mut self, copy: Pixels, _: &mut Screen) {
+        if let Some(shown) = &mut self.shown {
+            let original = std::mem::replace(&mut shown.source.pixels, copy);
+            shown.full_requested = false;
+            std::thread::spawn(move || drop(original));
         }
     }
 
     /// Draws the visible part of the image at window resolution.
     fn present(&mut self, quality: Quality, screen: &mut Screen) {
         self.view = screen.number();
+        self.release.stop();
         self.message = SharedString::default();
         let (Some(shown), Some(slot)) = (&self.shown, self.slot) else {
             return;
@@ -568,10 +614,13 @@ impl Pane {
 
 impl Shown {
     fn needs_original(&self) -> bool {
-        let detail = self.source.pixels.width() as f64 / self.source.full.w;
-        !self.source.is_full_resolution()
-            && !self.viewport.is_fitted()
-            && self.viewport.zoom() > detail * 1.001
+        !self.source.is_full_resolution() && self.needs_more_than(self.source.pixels.width())
+    }
+
+    /// Whether a copy this wide lacks detail that the view shows.
+    fn needs_more_than(&self, width: u32) -> bool {
+        let detail = width as f64 / self.source.full.w;
+        !self.viewport.is_fitted() && self.viewport.zoom() > detail * 1.001
     }
 }
 

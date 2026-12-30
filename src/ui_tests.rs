@@ -1,9 +1,11 @@
 //! Drives the whole app with mouse and keyboard, in a window that only exists in memory.
 //! With `VIEWER_SHOTS=<folder>` every step is also written there as a picture.
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::Ordering::SeqCst;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
@@ -22,6 +24,8 @@ type Queue = Arc<Mutex<Vec<Box<dyn FnOnce() + Send>>>>;
 struct Memory {
     window: Rc<MinimalSoftwareWindow>,
     queue: Queue,
+    start: Instant,
+    skipped: Rc<Cell<Duration>>,
 }
 
 struct Proxy(Queue);
@@ -48,6 +52,10 @@ impl Platform for Memory {
     fn new_event_loop_proxy(&self) -> Option<Box<dyn EventLoopProxy>> {
         Some(Box::new(Proxy(self.queue.clone())))
     }
+
+    fn duration_since_start(&self) -> Duration {
+        self.start.elapsed() + self.skipped.get()
+    }
 }
 
 const SIZE: PhysicalSize = PhysicalSize {
@@ -60,6 +68,7 @@ struct Driver {
     window: Rc<MinimalSoftwareWindow>,
     ui: MainWindow,
     queue: Queue,
+    skipped: Rc<Cell<Duration>>,
     shots: Option<PathBuf>,
     count: usize,
     dir: tempfile::TempDir,
@@ -69,9 +78,12 @@ impl Driver {
     fn new() -> Self {
         let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
         let queue = Queue::default();
+        let skipped = Rc::default();
         let platform = Memory {
             window: window.clone(),
             queue: queue.clone(),
+            start: Instant::now(),
+            skipped: Rc::clone(&skipped),
         };
         slint::platform::set_platform(Box::new(platform)).unwrap();
         let ui = MainWindow::new().unwrap();
@@ -93,6 +105,7 @@ impl Driver {
             window,
             ui,
             queue,
+            skipped,
             shots,
             count: 0,
             dir,
@@ -114,16 +127,18 @@ impl Driver {
     fn settle(&mut self) {
         let start = Instant::now();
         let mut quiet_since = start;
-        while quiet_since.elapsed() < Duration::from_millis(40) {
+        loop {
             assert!(
                 start.elapsed() < Duration::from_secs(20),
                 "it never gets quiet"
             );
-            let mut busy = !self.queue.lock().unwrap().is_empty();
-            self.turn();
+            // In this order: a job hands over its result before it ends.
+            let mut busy = worker::RUNNING.load(SeqCst) > 0;
+            busy |= !self.queue.lock().unwrap().is_empty();
             // Drawing smoothly and decoding again wait for a timer.
             busy |= slint::platform::duration_until_next_timer_update()
                 .is_some_and(|wait| wait < Duration::from_millis(300));
+            self.turn();
             with_app(|app| {
                 let panes = app.tabs.iter().filter(|pane| pane.is_on_screen());
                 let rows = app.screen.rows.iter();
@@ -133,9 +148,18 @@ impl Driver {
             });
             if busy {
                 quiet_since = Instant::now();
+            } else if quiet_since.elapsed() > Duration::from_millis(40) {
+                break;
             }
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// Moves the clock on, as if nobody touched the window for so long.
+    fn wait(&mut self, seconds: f32) {
+        let time = Duration::from_secs_f32(seconds);
+        self.skipped.set(self.skipped.get() + time);
+        self.settle();
     }
 
     fn pixels(&self) -> SharedPixelBuffer<Rgb8Pixel> {
@@ -145,6 +169,10 @@ impl Driver {
             renderer.render(buffer.make_mut_slice(), SIZE.width as usize);
         });
         buffer
+    }
+
+    fn look(&self) -> Vec<Rgb8Pixel> {
+        self.pixels().as_slice().to_vec()
     }
 
     fn shot(&mut self, name: &str) -> SharedPixelBuffer<Rgb8Pixel> {
@@ -314,6 +342,219 @@ fn fb20261229a_a_minimized_window_does_nothing(d: &mut Driver) {
     d.keys(&[Key::Control], "w");
 }
 
+/// How many panes have their picture in full.
+fn originals() -> usize {
+    let mut count = 0;
+    with_app(|app| count = app.tabs.iter().filter(|pane| pane.holds_original()).count());
+    count
+}
+
+/// Longer than a pane keeps an original that it doesn't need.
+const LONG: f32 = 6.0;
+
+/// What the render thread is asked for in the next seconds, instead of having it done.
+fn asked(d: &mut Driver, seconds: f32) -> Vec<Redraw> {
+    let (mut renderer, asked) = mpsc::channel();
+    with_app(|app| std::mem::swap(&mut app.screen.renderer, &mut renderer));
+    d.wait(seconds);
+    with_app(|app| std::mem::swap(&mut app.screen.renderer, &mut renderer));
+    drop(renderer);
+    asked.iter().collect()
+}
+
+/// Zooms the first pane by notches of the wheel, and doesn't wait for anything.
+fn zoom_now(notches: f32) {
+    with_app(|app| {
+        app.change_view(0, |pane, s| {
+            pane.zoom_by(60.0 * notches, 300.0, 300.0, s)
+        })
+    });
+}
+
+/// Four photos of 48 MP side by side took 650 MB for as long as they were open, once they had been
+/// zoomed in.
+fn an_original_goes_after_zooming_out(d: &mut Driver) {
+    let photo = d.image("large/a.png", 3000, 2000, RED);
+    d.open(&[&photo]);
+    d.wheel(300.0, 300.0, 8.0);
+    let zoomed = d.look();
+    d.wait(LONG);
+    assert_eq!(originals(), 1, "it is needed");
+
+    d.wheel(300.0, 300.0, -9.0);
+    let fitted = d.look();
+    d.wait(3.0);
+    zoom_now(8.0);
+    assert_eq!(originals(), 1, "zooming in again is sharp at once");
+    d.settle();
+    d.wait(3.0);
+    zoom_now(-9.0);
+    let mut redraws = asked(d, 2.5);
+    assert_eq!(redraws.len(), 1, "only the view: the time starts anew");
+    with_app(|app| app.screen.renderer.send(redraws.remove(0)).unwrap());
+    d.settle();
+
+    d.pixels();
+    d.wait(LONG);
+    assert_eq!(originals(), 0, "it is kept");
+    let drawn = d.window.draw_if_needed(|_| ());
+    assert!(!drawn && d.look() == fitted, "it shows when the original goes");
+    zoom_now(0.0);
+    d.settle();
+    assert!(d.look() == fitted, "it shows at the next change");
+    assert!(asked(d, LONG).is_empty(), "once is enough");
+    d.wheel(300.0, 300.0, 8.0);
+    assert!(originals() == 1 && d.look() == zoomed, "it comes back");
+
+    // It may also come when the view is whole again already.
+    d.wheel(300.0, 300.0, -9.0);
+    d.wait(LONG);
+    zoom_now(8.0);
+    zoom_now(-9.0);
+    d.settle();
+    assert_eq!(originals(), 1);
+    d.wait(LONG);
+    assert_eq!(originals(), 0);
+
+    // In a window that is minimized, and of a file that is gone.
+    d.wheel(300.0, 300.0, 8.0);
+    d.wheel(300.0, 300.0, -9.0);
+    let minimize = |d: &Driver, minimized: bool| {
+        d.window.window().set_minimized(minimized);
+        with_app(App::on_window_resized);
+    };
+    minimize(d, true);
+    std::fs::remove_file(&photo).unwrap();
+    d.wait(LONG);
+    assert_eq!(originals(), 0);
+    minimize(d, false);
+    d.settle();
+    assert!(d.look() == fitted, "after it was minimized");
+    d.keys(&[Key::Control], "w");
+}
+
+/// The user goes on before the copy that stands in for the original is there.
+fn a_late_copy_is_dropped(d: &mut Driver) {
+    let red = d.image("late/a.png", 3000, 2000, RED);
+    let green = d.image("late/b.png", 3000, 2000, GREEN);
+    d.open(&[&red, &green]);
+    d.keys(&[Key::Control], "1");
+    let late = |d: &mut Driver| {
+        d.wheel(300.0, 300.0, 8.0);
+        d.wheel(300.0, 300.0, -30.0);
+        let mut asked = asked(d, LONG);
+        assert_eq!(asked.len(), 1);
+        asked.remove(0)
+    };
+    let arrives = |d: &mut Driver, copy: Redraw| {
+        let before = d.look();
+        let (view, pixels, then) = copy.draw();
+        with_app(|app| app.on_redrawn(view, pixels, then));
+        d.settle();
+        assert!(d.look() == before);
+    };
+    let copy = late(d);
+    d.wheel(300.0, 300.0, 8.0);
+    arrives(d, copy);
+    assert_eq!(originals(), 1, "zoomed in again");
+    let copy = late(d);
+    d.keys(&[], Key::RightArrow);
+    d.wheel(300.0, 300.0, 8.0);
+    arrives(d, copy);
+    assert_eq!(originals(), 1, "at the next picture");
+    let copy = late(d);
+    d.keys(&[Key::Control], "2");
+    d.wheel(300.0, 300.0, 8.0);
+    arrives(d, copy);
+    assert_eq!(originals(), 1, "in another tab");
+
+    // Side by side both go.
+    with_app(|app| app.join(0));
+    d.wheel(200.0, 400.0, 10.0);
+    d.wheel(200.0, 400.0, -30.0);
+    assert_eq!(originals(), 2);
+    let both = d.look();
+    d.wait(LONG);
+    assert!(originals() == 0 && d.look() == both);
+    d.keys(&[Key::Control], "w");
+    d.keys(&[Key::Control], "w");
+}
+
+/// Hardly larger than fitted, and smaller than fitted since the window grew.
+fn an_original_goes_from_views_that_are_not_fitted(d: &mut Driver) {
+    let photo = d.image("nearly/a.png", 3000, 2000, RED);
+    d.open(&[&photo]);
+    let zoom = || {
+        let mut zoom = 0.0;
+        with_app(|app| zoom = app.tabs.get(0).unwrap().viewport().unwrap().zoom());
+        zoom
+    };
+    let zoom_to = |d: &mut Driver, to: f64| {
+        with_app(|app| {
+            app.change_view(0, |pane, s| {
+                pane.pinch_started();
+                pane.pinch((to / pane.viewport().unwrap().zoom()) as f32, 600.0, 400.0, s);
+            })
+        });
+        d.settle();
+    };
+    let fit = zoom();
+    let smaller = PhysicalSize::new(1200, 800);
+    for (window, to) in [(SIZE, fit * 1.0002), (smaller, fit * 0.95)] {
+        d.window.set_size(window);
+        d.settle();
+        zoom_to(d, 1.0);
+        zoom_to(d, to);
+        d.window.set_size(SIZE);
+        d.settle();
+        assert!(originals() == 1 && zoom() != fit);
+        let before = d.look();
+        d.wait(LONG);
+        assert!(originals() == 0 && d.look() == before, "at {to}");
+        zoom_to(d, to);
+        assert!(asked(d, LONG).is_empty() && originals() == 0, "at {to}");
+        zoom_to(d, 0.01);
+    }
+    d.keys(&[Key::Control], "w");
+}
+
+/// Of these the original is what a fitted view shows, or more than a decoded picture.
+fn some_originals_stay(d: &mut Driver) {
+    let small = d.image("small/a.png", 400, 300, BLUE);
+    let vector = small.with_file_name("a.svg");
+    std::fs::write(
+        &vector,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="4000" height="3000"><circle r="2000"/></svg>"#,
+    )
+    .unwrap();
+    // Every frame is on screen for longer than an original is kept.
+    let slow = small.with_file_name("a.gif");
+    let file = std::fs::File::create(&slow).unwrap();
+    let mut gif = image::codecs::gif::GifEncoder::new_with_speed(file, 30);
+    for green in [90, 180] {
+        let picture = image::RgbaImage::from_pixel(1600, 1200, image::Rgba([0, green, 0, 255]));
+        let delay = image::Delay::from_numer_denom_ms(60_000, 1);
+        gif.encode_frame(image::Frame::from_parts(picture, 0, 0, delay))
+            .unwrap();
+    }
+    drop(gif);
+    for file in [&small, &vector, &slow] {
+        d.open(&[file]);
+        d.window.set_size(PhysicalSize::new(1200, 800));
+        d.settle();
+        assert_eq!(originals(), 1);
+        d.wheel(300.0, 300.0, 8.0);
+        d.wheel(300.0, 300.0, -9.0);
+        assert!(asked(d, LONG).is_empty(), "{}", file.display());
+        // Not fitted, and no more than the fitted view shows.
+        zoom_now(0.002);
+        d.settle();
+        assert!(asked(d, LONG).is_empty(), "{}", file.display());
+        d.keys(&[Key::Control], "w");
+        d.window.set_size(SIZE);
+    }
+}
+
 const RED: [u8; 3] = [200, 40, 40];
 const GREEN: [u8; 3] = [40, 160, 60];
 const BLUE: [u8; 3] = [40, 70, 200];
@@ -325,6 +566,16 @@ fn a_window_with_tabs() {
     d.shot("empty");
     assert!(d.tabs().is_empty());
     fb20261229a_a_minimized_window_does_nothing(&mut d);
+    // A look for a newer version would change the window.
+    with_app(|app| app.change_settings(|s| s.check = false));
+    for test in [
+        an_original_goes_after_zooming_out,
+        a_late_copy_is_dropped,
+        an_original_goes_from_views_that_are_not_fitted,
+        some_originals_stay,
+    ] {
+        test(&mut d);
+    }
 
     let red = d.image("trip/IMG_20260101_120001.png", 3000, 2000, RED);
     let green = d.image("trip/IMG_20260101_120002.png", 3000, 2000, GREEN);

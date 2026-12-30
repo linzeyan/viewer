@@ -344,6 +344,19 @@ fn four_large_photos_side_by_side() {
     d.wheel(300.0, 200.0, -30.0);
     finish(&mut d);
     state("4 x 48 MP: zoomed out again");
+    d.skipped.set(d.skipped.get() + Duration::from_secs(6));
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(2) {
+        let turn = Instant::now();
+        d.turn();
+        steps.change.push(ms(turn));
+        let draw = Instant::now();
+        d.pixels();
+        steps.draw.push(ms(draw));
+    }
+    steps.report("4 x 48 MP: the 5th second after zooming out");
+    finish(&mut d);
+    state("4 x 48 MP: 6 s after zooming out");
     for i in 0..10 {
         with_app(|app| app.select(if i % 2 == 0 { 4 } else { 0 }));
         d.settle();

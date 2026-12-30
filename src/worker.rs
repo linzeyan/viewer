@@ -1,5 +1,9 @@
 use std::sync::mpsc;
 
+/// How many jobs run right now, for tests that wait until all is done.
+#[cfg(test)]
+pub static RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Deeply nested SVG groups recurse in usvg and resvg. Only touched pages use memory.
 pub const STACK: usize = 256 << 20;
 
@@ -24,7 +28,11 @@ pub fn spawn<T: Send + 'static>(
                         waiting.retain(|old| key(old) != key(&newer));
                         waiting.push(newer);
                     }
+                    #[cfg(test)]
+                    RUNNING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     job(waiting.remove(0));
+                    #[cfg(test)]
+                    RUNNING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
                 }
             }
         })

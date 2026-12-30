@@ -36,7 +36,7 @@ use slint::winit_030::{EventResult, WinitWindowAccessor};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
 use decode::{DecodeError, Request};
-use pane::{Pane, Redraw, Screen};
+use pane::{Pane, Redraw, Screen, Then};
 use render::{Pixels, Source};
 use settings::{Period, Settings};
 use tabs::Tabs;
@@ -109,9 +109,9 @@ impl App {
             "render",
             |r: &Redraw| r.slot,
             |redraw: Redraw| {
-                let (view, pixels) = redraw.draw();
+                let (view, pixels, then) = redraw.draw();
                 let _ = slint::invoke_from_event_loop(move || {
-                    with_app(|app| app.on_redrawn(view, pixels));
+                    with_app(|app| app.on_redrawn(view, pixels, then));
                 });
             },
         );
@@ -469,9 +469,9 @@ impl App {
         }
     }
 
-    fn on_redrawn(&mut self, view: u64, pixels: Pixels) {
+    fn on_redrawn(&mut self, view: u64, pixels: Pixels, then: Then) {
         if let Some(pane) = self.tabs.iter_mut().find(|pane| pane.shows(view)) {
-            pane.on_redrawn(pixels, &mut self.screen);
+            then(pane, pixels, &mut self.screen);
         }
     }
 
