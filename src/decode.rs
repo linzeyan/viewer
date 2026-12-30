@@ -173,6 +173,10 @@ fn svg_options(fallback: &'static str) -> usvg::Options<'static> {
             }),
             select_fallback: select_fallback(fallback),
         },
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_string: Box::new(|_, _| None),
+            ..Default::default()
+        },
         ..Default::default()
     }
 }
@@ -431,6 +435,35 @@ mod tests {
         let path = dir.path().join("really-a-png.jpg");
         RgbImage::new(4, 4).save_with_format(&path, image::ImageFormat::Png).unwrap();
         assert!(decode(&path, Target::Full).is_ok());
+    }
+
+    /// fb20261230a: showing an SVG from someone else opened whatever path its `<image>` named.
+    #[test]
+    fn fb20261230a_an_svg_opens_no_other_file() {
+        const DOT: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let dir = tempfile::tempdir().unwrap();
+        RgbImage::from_pixel(9, 9, Rgb([255, 0, 0])).save(dir.path().join("other.png")).unwrap();
+        std::fs::write(dir.path().join("other.svg"), HALF_RED_HALF_BLUE).unwrap();
+        let other = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+        let drawn = |body: &str| {
+            let path = dir.path().join("shown.svg");
+            let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9">{body}</svg>"#);
+            std::fs::write(&path, svg).unwrap();
+            let Pixels::Rgba(pixels) = decode(&path, Target::Full).unwrap().pixels else { unreachable!() };
+            pixels.as_slice().iter().any(|p| p.a > 0)
+        };
+        let image = |href: &str| format!(r#"<image width="9" height="9" href="{href}"/>"#);
+        let filter = format!(
+            r##"<filter id="f"><feImage href="{}"/></filter><rect width="9" height="9" filter="url(#f)"/>"##,
+            other("other.png"),
+        );
+        let opened = [
+            ("a PNG", drawn(&image(&other("other.png")))),
+            ("an SVG", drawn(&image(&other("other.svg")))),
+            ("a PNG by a filter", drawn(&filter)),
+        ];
+        assert!(opened.iter().all(|(_, was)| !was), "drawn from another file: {opened:?}");
+        assert!(drawn(&image(&format!("data:image/png;base64,{DOT}"))), "a picture inside the SVG is gone");
     }
 
     const HALF_RED_HALF_BLUE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10">
